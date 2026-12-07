@@ -49,6 +49,9 @@ async function setup(opts: { connected?: boolean; failSend?: string } = {}) {
     async groupMetadata() {
       return null;
     },
+    checkPresencePatch() {
+      return true;
+    },
   } as unknown as WhatsApp;
   const server = buildServer({ cfg, wa, queries, approvals, log: makeLogger("silent") });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -169,6 +172,7 @@ test("withdraw and status listing", async () => {
   assert.equal(st.json.verbinding, "verbonden");
   assert.equal(st.json.wachtende_voorstellen.length, 0);
   assert.equal(st.json.nummer, "+31600000000");
+  assert.equal(st.json.meldingen_fix_2553, true);
 });
 
 test("read tools: chats, berichten, zoek_berichten, bericht_context, zoek_contacten", async () => {

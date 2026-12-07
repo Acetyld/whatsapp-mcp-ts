@@ -16,7 +16,8 @@ import makeWASocket, {
   type WAMessage,
   type WASocket,
 } from "baileys";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import type { Logger } from "./log.ts";
@@ -92,7 +93,20 @@ export class WhatsApp {
     return this.registered;
   }
 
+  /** The install-time patch for Baileys #2553 (see scripts/patch-baileys.mjs) must be in place. */
+  checkPresencePatch(): boolean {
+    try {
+      const file = path.join(path.dirname(createRequire(import.meta.url).resolve("baileys/package.json")), "lib/Socket/socket.js");
+      const ok = readFileSync(file, "utf8").includes("patched: Baileys #2553");
+      if (!ok) this.log.error("Baileys #2553 patch missing: the account will show online and the phone gets no notifications");
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   async start(): Promise<void> {
+    this.checkPresencePatch();
     const auth = await useSqliteAuthState({ dbPath: path.join(this.cfg.dataDir, "auth.db") });
     this.closeAuth = auth.close;
     this.registered = Boolean(auth.state.creds.registered || auth.state.creds.me?.id);

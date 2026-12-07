@@ -4,6 +4,7 @@ WORKDIR /app
 # better-sqlite3 normally uses a prebuilt binary; the toolchain is only a fallback.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
+COPY scripts ./scripts
 RUN npm ci --omit=dev --no-audit --no-fund
 
 FROM node:24-bookworm-slim

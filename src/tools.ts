@@ -82,6 +82,7 @@ export function buildServer(deps: Deps): McpServer {
         nummer: wa.me.jid ? `+${wa.me.jid.split("@")[0]}` : undefined,
         naam: wa.me.name ?? undefined,
         als_online_zichtbaar: wa.isOnline ?? undefined,
+        meldingen_fix_2553: wa.checkPresencePatch(),
         laatste_bericht_binnen: formatTime(wa.lastInboundAt),
         stil_alarm:
           cfg.silenceAlarmMinutes && silentMinutes !== null && silentMinutes > cfg.silenceAlarmMinutes && wa.state === "verbonden"
