@@ -1,81 +1,94 @@
-import { pino } from "pino";
-import { initializeDatabase } from "./db/index.ts";
-import { startMcpServer } from "./mcp.ts";
-import {
-  initSessionManager,
-  restoreSessions,
-  stopAllSessions,
-} from "./sessions.ts";
+import { Approvals } from "./approvals.ts";
+import { loadConfig } from "./config.ts";
+import { openDb } from "./db.ts";
+import { startHttp } from "./http.ts";
+import { Lease } from "./lease.ts";
+import { makeLogger } from "./log.ts";
+import { MediaStore } from "./media.ts";
+import { Queries } from "./queries.ts";
+import { Store } from "./store.ts";
+import { buildServer } from "./tools.ts";
+import { WhatsApp } from "./wa.ts";
 
-const dataDir = process.env.WHATSAPP_MCP_DATA_DIR || ".";
-const waLogger = pino(
-  {
-    level: process.env.LOG_LEVEL || "info",
-    timestamp: pino.stdTimeFunctions.isoTime,
-  },
-  pino.destination(`${dataDir}/wa-logs.txt`),
-);
+const cfg = loadConfig();
+const log = makeLogger(cfg.logLevel);
 
-const mcpLogger = pino(
-  {
-    level: process.env.LOG_LEVEL || "info",
-    timestamp: pino.stdTimeFunctions.isoTime,
-  },
-  pino.destination(`${dataDir}/mcp-logs.txt`),
-);
+process.umask(0o077);
 
-async function main() {
-  mcpLogger.info("Starting WhatsApp MCP Server...");
+const db = openDb(cfg.dataDir);
+const store = new Store(db);
+const lease = new Lease(store);
+await lease.acquire(90_000, (m) => log.warn(m));
 
+const approvals = new Approvals(store, { ttlMinutes: cfg.approvalTtlMinutes, maxPerHour: cfg.sendMaxPerHour });
+approvals.expireAllOnStart();
+const queries = new Queries(store);
+const media = new MediaStore(cfg, store, log);
+const wa = new WhatsApp(cfg, store, log);
+wa.media = media;
+
+let httpServer: import("node:http").Server | null = null;
+let shuttingDown = false;
+async function shutdown(code: number, reason: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log.info({ reason }, "shutting down");
+  const force = setTimeout(() => process.exit(code), 10_000);
+  force.unref();
   try {
-    mcpLogger.info("Initializing database...");
-    initializeDatabase();
-    mcpLogger.info("Database initialized successfully.");
-
-    initSessionManager(waLogger);
-    mcpLogger.info("Restoring WhatsApp sessions with saved credentials...");
-    await restoreSessions();
-  } catch (error: any) {
-    mcpLogger.fatal(
-      { err: error },
-      "Failed during initialization",
-    );
-    process.exit(1);
+    httpServer?.close();
+    await wa.stop();
+  } finally {
+    lease.release();
+    db.close();
+    process.exit(code);
   }
-
-  try {
-    mcpLogger.info("Starting MCP server...");
-    await startMcpServer(mcpLogger, waLogger);
-    mcpLogger.info("MCP Server started and listening.");
-  } catch (error: any) {
-    mcpLogger.fatal({ err: error }, "Failed to start MCP server");
-    process.exit(1);
-  }
-
-  mcpLogger.info("Application setup complete. Running...");
 }
 
-async function shutdown(signal: string) {
-  mcpLogger.info(`Received ${signal}. Shutting down gracefully...`);
-
-  try {
-    stopAllSessions();
-  } catch (error) {
-    mcpLogger.warn({ err: error }, "Error while stopping WhatsApp sessions");
-  }
-
-  waLogger.flush();
-  mcpLogger.flush();
-
-  process.exit(0);
-}
-
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-
-main().catch((error) => {
-  mcpLogger.fatal({ err: error }, "Unhandled error during application startup");
-  waLogger.flush();
-  mcpLogger.flush();
-  process.exit(1);
+lease.startBeat(() => {
+  log.error("lease taken over by another process, stopping");
+  void shutdown(1, "lease lost");
 });
+
+function prune(): void {
+  try {
+    const r = store.prune(cfg.retentionDays);
+    if (r.messages || r.reactions || r.proposals) log.info(r, "retention prune");
+    const m = media.prune();
+    if (m.files) log.info(m, "media prune");
+  } catch (err) {
+    log.error({ err: (err as Error).message }, "retention prune failed");
+  }
+}
+prune();
+setInterval(prune, 6 * 3600 * 1000).unref();
+// Voice messages whose transcription did not happen yet (restart, endpoint down): try again.
+media.retryPending();
+setInterval(() => media.retryPending(), 10 * 60 * 1000).unref();
+
+httpServer = startHttp(
+  cfg,
+  log,
+  () => buildServer({ cfg, wa, queries, approvals, media, log }),
+  () => ({
+    state: wa.state,
+    silentMinutes: wa.lastInboundAt ? Math.floor((Date.now() / 1000 - wa.lastInboundAt) / 60) : null,
+    silenceAlarm:
+      cfg.silenceAlarmMinutes > 0 &&
+      wa.state === "verbonden" &&
+      wa.lastInboundAt !== null &&
+      Date.now() / 1000 - wa.lastInboundAt > cfg.silenceAlarmMinutes * 60,
+  }),
+);
+
+process.on("SIGTERM", () => void shutdown(0, "SIGTERM"));
+process.on("SIGINT", () => void shutdown(0, "SIGINT"));
+process.on("unhandledRejection", (err) => {
+  log.error({ err: (err as Error)?.message }, "unhandled rejection");
+});
+process.on("uncaughtException", (err) => {
+  log.error({ err: err.message }, "uncaught exception");
+  void shutdown(1, "uncaught exception");
+});
+
+await wa.start();

@@ -1,0 +1,513 @@
+import makeWASocket, {
+  Browsers,
+  defaultReconnectPolicy,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  isJidGroup,
+  isLidUser,
+  isPnUser,
+  jidNormalizedUser,
+  makeCacheableSignalKeyStore,
+  normalizeMessageContent,
+  useSqliteAuthState,
+  WAMessageStubType,
+  type BaileysEventMap,
+  type GroupMetadata,
+  type WAMessage,
+  type WASocket,
+} from "baileys";
+import { readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import type { Config } from "./config.ts";
+import type { Logger } from "./log.ts";
+import type { MediaStore } from "./media.ts";
+import { describeContent, parseMessage, toSeconds } from "./parse.ts";
+import type { Store } from "./store.ts";
+
+export type ConnState =
+  | "gestart"
+  | "verbinden"
+  | "koppelen"
+  | "verbonden"
+  | "opnieuw_verbinden"
+  | "niet_verbonden"
+  | "uitgelogd"
+  | "vervangen";
+
+const GROUP_META_MAX_AGE = 6 * 3600;
+
+function boomCode(err: unknown): number | undefined {
+  const e = err as { output?: { statusCode?: number } } | undefined;
+  return e?.output?.statusCode;
+}
+
+/** A recipient we are willing to send to: a person (phone number or LID) or a group. */
+export function isSendableJid(jid: string): boolean {
+  if (/^\d{6,15}@s\.whatsapp\.net$/.test(jid)) return true;
+  if (/^\d{6,20}@lid$/.test(jid)) return true;
+  if (/^\d{6,20}(-\d{6,12})?@g\.us$/.test(jid)) return true;
+  return false;
+}
+
+export class WhatsApp {
+  readonly cfg: Config;
+  readonly store: Store;
+  readonly log: Logger;
+  sock: WASocket | null = null;
+  state: ConnState = "gestart";
+  stateSince = Date.now();
+  lastError: string | null = null;
+  me: { jid: string | null; lid: string | null; name: string | null } = { jid: null, lid: null, name: null };
+  isOnline: boolean | null = null;
+  lastInboundAt: number | null = null;
+  /** Downloads photos and voice messages (and transcribes the voice ones). Set by main.ts. */
+  media: MediaStore | null = null;
+  private closeAuth: (() => void) | null = null;
+  private pairing: {
+    number: string;
+    resolve: (code: string) => void;
+    reject: (err: Error) => void;
+    requested: boolean;
+  } | null = null;
+  private groupFetches = new Map<string, Promise<GroupMetadata | null>>();
+  private registered = false;
+  private lastQrAt = 0;
+  private stopped = false;
+
+  constructor(cfg: Config, store: Store, log: Logger) {
+    this.cfg = cfg;
+    this.store = store;
+    this.log = log;
+    const last = store.getMeta("last_inbound_at");
+    this.lastInboundAt = last ? Number(last) : null;
+  }
+
+  private setState(s: ConnState, error?: string | null): void {
+    if (s !== this.state) {
+      this.state = s;
+      this.stateSince = Date.now();
+      this.log.info({ state: s }, "connection state");
+    }
+    if (error !== undefined) this.lastError = error;
+  }
+
+  get isRegistered(): boolean {
+    return this.registered;
+  }
+
+  /** The install-time patch for Baileys #2553 (see scripts/patch-baileys.mjs) must be in place. */
+  checkPresencePatch(): boolean {
+    try {
+      const file = path.join(path.dirname(createRequire(import.meta.url).resolve("baileys/package.json")), "lib/Socket/socket.js");
+      const ok = readFileSync(file, "utf8").includes("patched: Baileys #2553");
+      if (!ok) this.log.error("Baileys #2553 patch missing: the account will show online and the phone gets no notifications");
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async start(): Promise<void> {
+    this.checkPresencePatch();
+    const auth = await useSqliteAuthState({ dbPath: path.join(this.cfg.dataDir, "auth.db") });
+    this.closeAuth = auth.close;
+    this.registered = Boolean(auth.state.creds.registered || auth.state.creds.me?.id);
+
+    let version: [number, number, number] | undefined;
+    try {
+      const latest = await fetchLatestBaileysVersion({ signal: AbortSignal.timeout(8000) });
+      version = latest.version as [number, number, number];
+    } catch {
+      this.log.warn("could not fetch the latest WhatsApp Web version, using the built-in one");
+    }
+
+    const waLog = this.log.child({ mod: "baileys" });
+    waLog.level = this.cfg.baileysLogLevel;
+
+    const sock = makeWASocket({
+      auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, waLog) },
+      ...(version ? { version } : {}),
+      logger: waLog,
+      browser: Browsers.macOS("Chrome"),
+      autoConnect: false,
+      reconnect: (ctx) => {
+        const delay = defaultReconnectPolicy(ctx);
+        if (delay === false) {
+          if (ctx.statusCode === DisconnectReason.loggedOut) this.setState("uitgelogd", "uitgelogd op de telefoon");
+          else if (ctx.statusCode === DisconnectReason.connectionReplaced)
+            this.setState("vervangen", "een ander proces gebruikt dezelfde koppeling");
+          else if (!ctx.isLoggedIn) this.setState("niet_verbonden", "koppelen niet afgerond");
+          else this.setState("niet_verbonden", `verbinding gesloten (${ctx.statusCode ?? "onbekend"})`);
+        } else {
+          this.setState("opnieuw_verbinden", `verbinding verbroken (${ctx.statusCode ?? "onbekend"})`);
+          this.log.info({ attempt: ctx.attempt, delay, statusCode: ctx.statusCode }, "reconnecting");
+        }
+        return delay;
+      },
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      generateHighQualityLinkPreview: false,
+      // Only our own messages: answering a retry request with someone else's message would
+      // re-send it as ours (Baileys advisory, fixed in 7.0.2 with this rule).
+      getMessage: async (key) => {
+        if (!key.id) return undefined;
+        return this.store.getWAMessage(key.id, { fromMeOnly: true })?.message ?? undefined;
+      },
+      cachedGroupMetadata: async (jid) => this.store.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined,
+    });
+    this.sock = sock;
+
+    this.on(sock, "creds.update", async () => {
+      await auth.saveCreds();
+      this.registered = Boolean(auth.state.creds.registered || auth.state.creds.me?.id);
+    });
+    this.on(sock, "connection.update", (u) => this.onConnection(u));
+    this.on(sock, "messages.upsert", ({ messages, type }) => this.onMessages(messages, type));
+    this.on(sock, "messages.update", (updates) => this.onMessageUpdates(updates));
+    this.on(sock, "messages.reaction", (list) => {
+      for (const r of list) {
+        if (!r.key.id) continue;
+        const reactor = r.reaction.key?.fromMe
+          ? "me"
+          : (r.reaction.key?.participant || r.reaction.key?.remoteJid || "unknown");
+        const ms = toSeconds(r.reaction.senderTimestampMs);
+        this.store.applyReaction(r.key.id, reactor, r.reaction.text ?? "", ms ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000));
+      }
+    });
+    this.on(sock, "messages.delete", (d) => {
+      if ("all" in d) this.store.deleteChat(d.jid);
+      else {
+        for (const k of d.keys) {
+          if (!k.id) continue;
+          this.store.applyRevoke(k.id, Math.floor(Date.now() / 1000));
+          this.media?.remove(k.id);
+        }
+      }
+    });
+    this.on(sock, "chats.upsert", (chats) => this.onChats(chats));
+    this.on(sock, "chats.update", (chats) => this.onChats(chats));
+    this.on(sock, "chats.delete", (jids) => jids.forEach((j) => this.store.deleteChat(j)));
+    this.on(sock, "contacts.upsert", (c) => this.store.upsertContacts(c));
+    this.on(sock, "contacts.update", (c) => this.store.upsertContacts(c));
+    this.on(sock, "lid-mapping.update", (m) => this.store.addLidMapping(m.lid, m.pn));
+    // History sync: names, chats and LID mappings only. Messages from before the pairing are
+    // not stored (privacy choice); new messages arrive through messages.upsert.
+    this.on(sock, "messaging-history.set", (h) => {
+      for (const m of h.lidPnMappings ?? []) this.store.addLidMapping(m.lid, m.pn);
+      this.store.upsertContacts(h.contacts);
+      this.onChats(h.chats);
+    });
+    this.on(sock, "groups.upsert", (groups) => {
+      for (const g of groups) this.store.setGroupMeta(g.id, g.subject ?? null, g);
+    });
+    this.on(sock, "groups.update", (groups) => {
+      for (const g of groups) {
+        if (!g.id) continue;
+        if (g.subject) this.store.upsertChat(g.id, { name: g.subject });
+        this.store.invalidateGroupMeta(g.id);
+      }
+    });
+    this.on(sock, "group-participants.update", (u) => this.store.invalidateGroupMeta(u.id));
+
+    if (this.registered) {
+      this.setState("verbinden");
+      await this.connect();
+    } else {
+      this.setState("niet_verbonden", "nog niet gekoppeld, gebruik de tool koppelen");
+    }
+  }
+
+  /** Every event handler is guarded: one bad event must not take the process (and the login) down. */
+  private on<K extends keyof BaileysEventMap>(sock: WASocket, event: K, fn: (arg: BaileysEventMap[K]) => unknown): void {
+    sock.ev.on(event, (arg: BaileysEventMap[K]) => {
+      const report = (err: unknown) =>
+        this.log.error({ event, error: (err as Error)?.name ?? "Error", statusCode: boomCode(err) }, "event handler failed");
+      try {
+        const r = fn(arg);
+        if (r instanceof Promise) r.catch(report);
+      } catch (err) {
+        report(err);
+      }
+    });
+  }
+
+  private async connect(): Promise<void> {
+    try {
+      await this.sock!.connect();
+    } catch (err) {
+      this.log.warn({ statusCode: boomCode(err) }, "connect failed");
+    }
+  }
+
+  private onConnection(u: Partial<BaileysEventMap["connection.update"]>): void {
+    if (u.qr) this.lastQrAt = Date.now();
+    if (u.qr && this.pairing && !this.pairing.requested) {
+      this.sendPairingRequest();
+    } else if (u.qr && !this.pairing) {
+      // Not asked to pair: do not keep a QR loop running.
+      void this.sock?.disconnect();
+    }
+    if (u.connection === "connecting" && this.state !== "koppelen") this.setState("verbinden");
+    if (u.connection === "open") {
+      this.pairing = null;
+      const user = this.sock?.user;
+      this.me = {
+        jid: user?.id ? jidNormalizedUser(user.id) : null,
+        lid: user?.lid ? jidNormalizedUser(user.lid) : null,
+        name: user?.name ?? user?.notify ?? null,
+      };
+      if (this.me.jid && this.me.lid) this.store.addLidMapping(this.me.lid, this.me.jid);
+      this.store.ownJid = this.me.jid;
+      this.setState("verbonden", null);
+      void this.goUnavailable();
+    }
+    if (u.isOnline === true) {
+      this.isOnline = true;
+      void this.goUnavailable();
+    } else if (u.isOnline === false) {
+      this.isOnline = false;
+    }
+    if (u.connection === "close") {
+      const code = boomCode(u.lastDisconnect?.error);
+      this.log.info({ statusCode: code, by: u.lastDisconnect?.initiatedBy }, "connection closed");
+      if (code === DisconnectReason.loggedOut) {
+        this.registered = false;
+        this.setState("uitgelogd", "uitgelogd op de telefoon; koppel opnieuw met de tool koppelen");
+      }
+      if (this.pairing?.requested && code !== DisconnectReason.restartRequired) {
+        this.pairing.reject(new Error(`koppelen afgebroken (${code ?? "onbekend"})`));
+        this.pairing = null;
+      }
+    }
+  }
+
+  /**
+   * Keep the phone's notifications: WhatsApp sends them only while no linked device is active.
+   * Baileys can still mark the account online with markOnlineOnConnect off (issue #2553).
+   */
+  private async goUnavailable(): Promise<void> {
+    if (!this.cfg.presenceUnavailable || !this.sock) return;
+    try {
+      await this.sock.sendPresenceUpdate("unavailable");
+    } catch (err) {
+      this.log.warn({ statusCode: boomCode(err) }, "could not set presence unavailable");
+    }
+  }
+
+  private onChats(chats: Partial<{ id?: string | null; name?: string | null; archived?: boolean | null; conversationTimestamp?: unknown }>[]): void {
+    for (const c of chats) {
+      if (!c.id) continue;
+      // conversationTimestamp is when the chat last had activity: lets chats list (and find) every chat
+      // from the initial sync, also before a message is stored there.
+      const ts = toSeconds(c.conversationTimestamp);
+      this.store.upsertChat(c.id, {
+        name: c.name ?? null,
+        archived: c.archived ?? null,
+        lastMessageAt: ts > 0 ? ts : null,
+      });
+    }
+  }
+
+  onMessages(messages: WAMessage[], type: string): void {
+    let stored = 0;
+    for (const msg of messages) {
+      try {
+        const p = parseMessage(msg);
+        switch (p.type) {
+          case "message":
+            if (this.store.saveMessage(p, msg)) {
+              stored++;
+              if (!p.fromMe) this.markInbound(p.ts);
+              // Fire and forget: the queue inside MediaStore does the work, one file at a time.
+              this.media?.handle(p, msg);
+            }
+            break;
+          case "edit":
+            this.store.applyEdit(p.targetId, p.text, p.ts);
+            break;
+          case "revoke":
+            this.store.applyRevoke(p.targetId, p.ts);
+            this.media?.remove(p.targetId);
+            break;
+          case "reaction":
+            this.store.applyReaction(p.targetId, p.reactorJid, p.emoji, p.ts);
+            break;
+          case "ignore":
+            break;
+        }
+      } catch (err) {
+        this.log.error({ err: (err as Error).message, id: msg.key?.id }, "could not store message");
+      }
+    }
+    if (stored) this.log.info({ type, stored, received: messages.length }, "messages stored");
+  }
+
+  private onMessageUpdates(updates: BaileysEventMap["messages.update"]): void {
+    for (const { key, update } of updates) {
+      if (!key.id) continue;
+      if (update.messageStubType === WAMessageStubType.REVOKE && update.message === null) {
+        this.store.applyRevoke(key.id, Math.floor(Date.now() / 1000));
+        this.media?.remove(key.id);
+        continue;
+      }
+      const edited = update.message?.editedMessage?.message;
+      if (edited) {
+        const d = describeContent(normalizeMessageContent(edited));
+        this.store.applyEdit(key.id, d?.text ?? null, toSeconds(update.messageTimestamp) || Math.floor(Date.now() / 1000));
+      }
+    }
+  }
+
+  private markInbound(ts: number): void {
+    const t = Math.max(ts, this.lastInboundAt ?? 0);
+    this.lastInboundAt = t;
+    this.store.setMeta("last_inbound_at", String(t));
+  }
+
+  private sendPairingRequest(): void {
+    const p = this.pairing;
+    if (!p || p.requested || !this.sock) return;
+    p.requested = true;
+    this.setState("koppelen");
+    this.sock
+      .requestPairingCode(p.number)
+      .then((code) => p.resolve(code))
+      .catch((err: Error) => p.reject(err));
+  }
+
+  /** Ask WhatsApp for an 8-character pairing code for this number. */
+  async requestPairing(numberRaw: string): Promise<string> {
+    if (this.state === "uitgelogd") await this.resetAuth();
+    if (this.registered) {
+      throw new Error("al gekoppeld; ontkoppel eerst op de telefoon (Gekoppelde apparaten) als je opnieuw wilt koppelen");
+    }
+    const number = numberRaw.replace(/\D/g, "").replace(/^00/, "").replace(/^0(?=6)/, "31");
+    if (!/^\d{8,15}$/.test(number)) throw new Error("ongeldig telefoonnummer, gebruik internationaal formaat zoals 31612345678");
+    if (!this.sock) throw new Error("server nog niet gestart");
+    if (this.pairing) this.pairing.reject(new Error("vervangen door een nieuwe koppelpoging"));
+    const code = new Promise<string>((resolve, reject) => {
+      this.pairing = { number, resolve, reject, requested: false };
+    });
+    code.catch(() => {}); // handled through the race below; avoids an unhandled rejection when it is replaced
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("WhatsApp gaf binnen 25 seconden geen koppelcode")), 25_000);
+      timer.unref();
+    });
+    // connect() resolves only once the connection is open, which needs the code first: do not await it.
+    if (["closed", "idle"].includes(this.sock.getStatus())) void this.connect();
+    // Already connected and showing a QR (an earlier attempt): ask right away instead of waiting for the next QR.
+    else if (Date.now() - this.lastQrAt < 60_000) this.sendPairingRequest();
+    try {
+      return await Promise.race([code, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * After a logout the stored keys are dead and Baileys keeps them: start over with an empty
+   * auth store and a new socket. Messages and contacts stay.
+   */
+  private async resetAuth(): Promise<void> {
+    this.log.info("resetting auth after logout");
+    try {
+      await this.sock?.disconnect();
+    } catch {
+      /* already closed */
+    }
+    this.sock = null;
+    this.closeAuth?.();
+    this.closeAuth = null;
+    for (const f of ["auth.db", "auth.db-wal", "auth.db-shm"]) {
+      rmSync(path.join(this.cfg.dataDir, f), { force: true });
+    }
+    this.registered = false;
+    this.me = { jid: null, lid: null, name: null };
+    await this.start();
+  }
+
+  ensureConnected(): WASocket {
+    if (!this.sock || this.state !== "verbonden") {
+      throw new Error(
+        `WhatsApp is niet verbonden (status: ${this.state}${this.lastError ? `, ${this.lastError}` : ""})`,
+      );
+    }
+    return this.sock;
+  }
+
+  /** Group metadata with a cache and one fetch per group at a time. */
+  async groupMetadata(jid: string): Promise<GroupMetadata | null> {
+    const cached = this.store.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE);
+    if (cached) return cached;
+    const inFlight = this.groupFetches.get(jid);
+    if (inFlight) return inFlight;
+    const sock = this.ensureConnected();
+    const p = sock
+      .groupMetadata(jid)
+      .then((meta) => {
+        this.store.setGroupMeta(jid, meta.subject ?? null, meta);
+        return meta;
+      })
+      .catch((err: Error) => {
+        this.log.warn({ statusCode: boomCode(err) }, "group metadata failed");
+        return null;
+      })
+      .finally(() => this.groupFetches.delete(jid));
+    this.groupFetches.set(jid, p);
+    return p;
+  }
+
+  /** Check a recipient before a proposal is made. Returns the jid to send to. */
+  async checkRecipient(jid: string): Promise<string> {
+    if (!isSendableJid(jid)) throw new Error(`ongeldige ontvanger ${jid}`);
+    const sock = this.ensureConnected();
+    if (isJidGroup(jid)) {
+      const meta = await this.groupMetadata(jid);
+      if (!meta) throw new Error("groep niet gevonden of je bent geen lid");
+      if (meta.announce) {
+        const mine = new Set([this.me.jid, this.me.lid].filter(Boolean));
+        const meAdmin = meta.participants.some(
+          (p) => (mine.has(jidNormalizedUser(p.id)) || mine.has(jidNormalizedUser(p.phoneNumber ?? ""))) && p.admin,
+        );
+        if (!meAdmin) throw new Error("in deze groep mogen alleen beheerders berichten sturen");
+      }
+      return jid;
+    }
+    if (isPnUser(jid)) {
+      const res = await sock.onWhatsApp(jid.split("@")[0]!);
+      const hit = res?.find((r) => r.exists);
+      if (!hit) throw new Error("dit nummer staat niet op WhatsApp");
+      return jidNormalizedUser(hit.jid);
+    }
+    if (isLidUser(jid)) return jid;
+    throw new Error(`ongeldige ontvanger ${jid}`);
+  }
+
+  async sendText(jid: string, text: string, quotedId: string | null): Promise<string> {
+    const sock = this.ensureConnected();
+    const quoted = quotedId ? this.store.getWAMessage(quotedId) : null;
+    if (quotedId && !quoted) throw new Error(`bericht ${quotedId} om te citeren niet gevonden`);
+    const sent = await sock.sendMessage(jid, { text }, quoted ? { quoted } : {});
+    if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
+    this.onMessages([sent], "sent");
+    void this.goUnavailable();
+    return sent.key.id;
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.pairing) this.pairing.reject(new Error("server stopt"));
+    try {
+      await this.sock?.disconnect();
+    } catch {
+      /* closing anyway */
+    }
+    this.closeAuth?.();
+  }
+
+  get isStopped(): boolean {
+    return this.stopped;
+  }
+}

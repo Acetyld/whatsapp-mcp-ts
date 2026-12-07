@@ -23,5 +23,3 @@ data/
 Thumbs.db
 .roo
 
-# npm lockfile (project uses Bun)
-package-lock.json

@@ -1,0 +1,356 @@
+import { downloadMediaMessage, normalizeMessageContent, type WAMessage } from "baileys";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import type { Config } from "./config.ts";
+import type { Logger } from "./log.ts";
+import { toSeconds, type ParsedMessage } from "./parse.ts";
+import type { MessageRow, Store } from "./store.ts";
+
+/**
+ * Photos and voice messages: downloaded when they arrive (the links expire), kept for a few days,
+ * and voice messages are transcribed so the words end up in the message text and in search.
+ *
+ * Downloading is a plain fetch from WhatsApp's media server. It sends no read receipt: blue ticks
+ * only come from Baileys' readMessages, which this server never calls.
+ */
+
+export type MediaKind = "image" | "voice";
+
+export type MediaRow = {
+  message_id: string;
+  from_me: number;
+  file: string;
+  mime: string | null;
+  bytes: number;
+  created_at: number;
+  tr_state: string | null;
+  tr_attempts: number;
+  tr_error: string | null;
+};
+
+/** What the transcription of a voice message can be: wacht, klaar, leeg (no speech), mislukt, uit, te_lang. */
+export const MAX_TRANSCRIBE_ATTEMPTS = 5;
+
+const EXT: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "audio/ogg": "ogg",
+  "audio/mpeg": "mp3",
+  "audio/mp4": "m4a",
+  "audio/aac": "aac",
+  "audio/amr": "amr",
+};
+
+function baseMime(mime: string | null | undefined): string {
+  return (mime ?? "").split(";")[0]!.trim().toLowerCase();
+}
+
+export function extFor(mime: string | null | undefined, kind: MediaKind): string {
+  return EXT[baseMime(mime)] ?? (kind === "image" ? "jpg" : "ogg");
+}
+
+/** The mime type to hand to a client: WhatsApp says "audio/ogg; codecs=opus", clients want "audio/ogg". */
+export function cleanMime(mime: string | null | undefined, kind: MediaKind): string {
+  return baseMime(mime) || (kind === "image" ? "image/jpeg" : "audio/ogg");
+}
+
+function safeName(id: string): string {
+  return id.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "x";
+}
+
+function now(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+export type MediaPlan = { kind: MediaKind; mime: string | null; declaredBytes: number; seconds: number };
+
+/** Is this message a photo, a voice message or an audio file we want to keep? Audio files are handled as voice. */
+export function mediaPlan(p: ParsedMessage, msg: WAMessage): MediaPlan | null {
+  if (p.kind !== "image" && p.kind !== "voice" && p.kind !== "audio") return null;
+  const content = normalizeMessageContent(msg.message);
+  if (p.kind === "image") {
+    const m = content?.imageMessage;
+    if (!m) return null;
+    return { kind: "image", mime: m.mimetype ?? null, declaredBytes: toSeconds(m.fileLength), seconds: 0 };
+  }
+  const m = content?.audioMessage;
+  if (!m) return null;
+  return { kind: "voice", mime: m.mimetype ?? null, declaredBytes: toSeconds(m.fileLength), seconds: m.seconds ?? 0 };
+}
+
+export function transcribeEndpoint(base: string): string {
+  return /\/audio\/transcriptions$/.test(base) ? base : `${base}/audio/transcriptions`;
+}
+
+type Download = (msg: WAMessage) => Promise<Buffer>;
+
+export class MediaStore {
+  readonly dir: string;
+  private readonly cfg: Config;
+  private readonly store: Store;
+  private readonly log: Logger;
+  private readonly download: Download;
+  private readonly fetchImpl: typeof fetch;
+  private queue: Promise<void> = Promise.resolve();
+  /** Transcriptions run in their own queue: a slow CPU transcriber must not hold up downloads, whose links expire. */
+  private trQueue: Promise<void> = Promise.resolve();
+
+  constructor(cfg: Config, store: Store, log: Logger, deps: { download?: Download; fetchImpl?: typeof fetch } = {}) {
+    this.cfg = cfg;
+    this.store = store;
+    this.log = log;
+    this.dir = path.join(cfg.dataDir, "media");
+    // No reuploadRequest on purpose: asking the sender's phone to upload again is extra traffic
+    // towards that person. A link that expired just means no file.
+    this.download = deps.download ?? ((msg) => downloadMediaMessage(msg, "buffer", {}));
+    this.fetchImpl = deps.fetchImpl ?? fetch;
+  }
+
+  get transcribing(): boolean {
+    return Boolean(this.cfg.transcribeUrl);
+  }
+
+  private get db() {
+    return this.store.db;
+  }
+
+  private enqueue(job: () => Promise<void>): void {
+    this.queue = this.queue.then(job).catch((err: Error) => {
+      this.log.error({ error: err?.name ?? "Error" }, "media job failed");
+    });
+  }
+
+  private enqueueTranscription(row: MediaRow): void {
+    this.trQueue = this.trQueue
+      .then(() => this.transcribeOne(row))
+      .catch((err: Error) => {
+        this.log.error({ error: err?.name ?? "Error" }, "transcription job failed");
+      });
+  }
+
+  /** Resolves when everything queued so far is done, transcriptions included. */
+  async idle(): Promise<void> {
+    await this.queue;
+    await this.trQueue;
+  }
+
+  /** Called for every newly stored message. Never throws and never blocks the message loop. */
+  handle(p: ParsedMessage, msg: WAMessage): void {
+    if (!this.cfg.mediaEnabled) return;
+    const plan = mediaPlan(p, msg);
+    if (!plan) return;
+    this.enqueue(() => this.fetchOne(p, msg, plan));
+  }
+
+  private limitFor(kind: MediaKind): number {
+    return kind === "image" ? this.cfg.mediaImageMaxBytes : this.cfg.mediaVoiceMaxBytes;
+  }
+
+  private async fetchOne(p: ParsedMessage, msg: WAMessage, plan: MediaPlan): Promise<void> {
+    const limit = this.limitFor(plan.kind);
+    if (plan.declaredBytes > limit) {
+      this.log.info({ kind: plan.kind, bytes: plan.declaredBytes }, "media skipped, too large");
+      return;
+    }
+    let buf: Buffer;
+    try {
+      buf = await this.download(msg);
+    } catch (err) {
+      const e = err as { name?: string; output?: { statusCode?: number } };
+      this.log.warn({ kind: plan.kind, error: e?.name ?? "Error", statusCode: e?.output?.statusCode }, "media download failed");
+      return;
+    }
+    if (buf.length > limit) {
+      this.log.info({ kind: plan.kind, bytes: buf.length }, "media skipped, too large");
+      return;
+    }
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const file = `${safeName(p.id)}${p.fromMe ? "-me" : ""}.${extFor(plan.mime, plan.kind)}`;
+    writeFileSync(path.join(this.dir, file), buf, { mode: 0o600 });
+    let state: string | null = null;
+    if (plan.kind === "voice") {
+      if (!this.transcribing) state = "uit";
+      else if (plan.seconds > this.cfg.transcribeMaxSeconds) state = "te_lang";
+      else state = "wacht";
+    }
+    this.db
+      .prepare(
+        `INSERT INTO media(message_id, from_me, file, mime, bytes, created_at, tr_state) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(message_id, from_me) DO NOTHING`,
+      )
+      .run(p.id, p.fromMe ? 1 : 0, file, plan.mime, buf.length, now(), state);
+    this.log.info({ kind: plan.kind, bytes: buf.length }, "media stored");
+    if (state === "wacht") {
+      const row = this.getRow(p.id, p.fromMe ? 1 : 0);
+      if (row) this.enqueueTranscription(row);
+    }
+  }
+
+  getRow(id: string, fromMe: number): MediaRow | null {
+    return (
+      (this.db.prepare("SELECT * FROM media WHERE message_id = ? AND from_me = ?").get(id, fromMe) as MediaRow | undefined) ?? null
+    );
+  }
+
+  private async transcribeOne(row: MediaRow): Promise<void> {
+    if (!this.transcribing) return;
+    this.db
+      .prepare("UPDATE media SET tr_attempts = tr_attempts + 1 WHERE message_id = ? AND from_me = ?")
+      .run(row.message_id, row.from_me);
+    const fail = (reason: string) => {
+      this.db
+        .prepare("UPDATE media SET tr_state = 'mislukt', tr_error = ? WHERE message_id = ? AND from_me = ?")
+        .run(reason, row.message_id, row.from_me);
+      this.log.warn({ reason, attempt: row.tr_attempts + 1 }, "transcription failed");
+    };
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(path.join(this.dir, path.basename(row.file)));
+    } catch {
+      fail("bestand ontbreekt");
+      return;
+    }
+    const form = new FormData();
+    form.append("file", new Blob([new Uint8Array(bytes)], { type: cleanMime(row.mime, "voice") }), `voice.${extFor(row.mime, "voice")}`);
+    form.append("model", this.cfg.transcribeModel);
+    form.append("response_format", "json");
+    if (this.cfg.transcribeLanguage) form.append("language", this.cfg.transcribeLanguage);
+    let text: string;
+    try {
+      const res = await this.fetchImpl(transcribeEndpoint(this.cfg.transcribeUrl), {
+        method: "POST",
+        headers: this.cfg.transcribeToken ? { authorization: `Bearer ${this.cfg.transcribeToken}` } : {},
+        body: form,
+        signal: AbortSignal.timeout(this.cfg.transcribeTimeoutSeconds * 1000),
+      });
+      if (!res.ok) {
+        fail(`HTTP ${res.status}`);
+        return;
+      }
+      const json = (await res.json()) as { text?: unknown };
+      if (typeof json.text !== "string") {
+        fail("onverwacht antwoord");
+        return;
+      }
+      text = json.text.trim();
+    } catch (err) {
+      const name = (err as Error)?.name;
+      fail(name === "TimeoutError" || name === "AbortError" ? "time-out" : "niet bereikbaar");
+      return;
+    }
+    this.db.transaction(() => {
+      if (text) {
+        this.db
+          .prepare(
+            "UPDATE messages SET text = ? WHERE id = ? AND from_me = ? AND deleted_at IS NULL AND kind IN ('voice', 'audio')",
+          )
+          .run(text, row.message_id, row.from_me);
+      }
+      this.db
+        .prepare("UPDATE media SET tr_state = ?, tr_error = NULL WHERE message_id = ? AND from_me = ?")
+        .run(text ? "klaar" : "leeg", row.message_id, row.from_me);
+    })();
+    this.log.info({ length: text.length }, "transcription stored");
+  }
+
+  /** Voice messages whose transcription is still open: after a restart, a failure, or a newly set endpoint. */
+  retryPending(): void {
+    if (!this.transcribing) return;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM media WHERE tr_state IN ('wacht', 'uit') OR (tr_state = 'mislukt' AND tr_attempts < ?)
+         ORDER BY created_at`,
+      )
+      .all(MAX_TRANSCRIBE_ATTEMPTS) as MediaRow[];
+    for (const row of rows) {
+      if (!existsSync(path.join(this.dir, path.basename(row.file)))) continue;
+      this.enqueueTranscription(row);
+    }
+  }
+
+  /** A message was deleted for everyone: its file goes too. */
+  remove(messageId: string): void {
+    const rows = this.db.prepare("SELECT file FROM media WHERE message_id = ?").all(messageId) as { file: string }[];
+    for (const r of rows) rmSync(path.join(this.dir, path.basename(r.file)), { force: true });
+    this.db.prepare("DELETE FROM media WHERE message_id = ?").run(messageId);
+  }
+
+  /** Delete files past the retention period, files of vanished messages, and stray files. */
+  prune(): { files: number } {
+    const cutoff = now() - this.cfg.mediaRetentionDays * 86400;
+    const old = this.db
+      .prepare(
+        `SELECT message_id, from_me, file FROM media
+         WHERE created_at < ?
+            OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = media.message_id AND m.from_me = media.from_me AND m.deleted_at IS NULL)`,
+      )
+      .all(cutoff) as { message_id: string; from_me: number; file: string }[];
+    this.db.transaction(() => {
+      for (const r of old) {
+        rmSync(path.join(this.dir, path.basename(r.file)), { force: true });
+        this.db.prepare("DELETE FROM media WHERE message_id = ? AND from_me = ?").run(r.message_id, r.from_me);
+      }
+    })();
+    let files = old.length;
+    if (existsSync(this.dir)) {
+      const known = new Set((this.db.prepare("SELECT file FROM media").all() as { file: string }[]).map((r) => r.file));
+      for (const f of readdirSync(this.dir)) {
+        if (known.has(f)) continue;
+        const full = path.join(this.dir, f);
+        // A file that has no row yet may be one that is being written right now: leave young ones.
+        if (Date.now() - statSync(full).mtimeMs < 3600_000) continue;
+        rmSync(full, { force: true });
+        files++;
+      }
+    }
+    return { files };
+  }
+
+  /** The stored file of a message, with the message row. */
+  read(messageId: string): { message: MessageRow; row: MediaRow; kind: MediaKind; bytes: Buffer } {
+    const message = this.store.getMessageRow(messageId);
+    if (!message) throw new Error(`bericht ${messageId} niet gevonden`);
+    if (message.deleted_at) throw new Error("dit bericht is voor iedereen verwijderd");
+    if (message.kind !== "image" && message.kind !== "voice" && message.kind !== "audio") {
+      throw new Error(`dit bericht is geen foto, spraakbericht of audiobestand (soort: ${message.kind})`);
+    }
+    const row = this.getRow(message.id, message.from_me);
+    if (!row) {
+      throw new Error(
+        message.kind !== "image" && message.text
+          ? "het audiobestand is niet meer bewaard (ouder dan de bewaartermijn); de transcriptie staat in de tekst van het bericht"
+          : "geen bestand bewaard: het kwam binnen voordat foto's en spraakberichten werden opgeslagen, was te groot, kon niet worden gedownload of is ouder dan de bewaartermijn",
+      );
+    }
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(path.join(this.dir, path.basename(row.file)));
+    } catch {
+      throw new Error("het bestand ontbreekt op de schijf");
+    }
+    return { message, row, kind: message.kind === "image" ? "image" : "voice", bytes };
+  }
+
+  stats() {
+    const files = this.db.prepare("SELECT count(*) AS n, coalesce(sum(bytes), 0) AS bytes FROM media").get() as {
+      n: number;
+      bytes: number;
+    };
+    const by = this.db
+      .prepare("SELECT tr_state AS s, count(*) AS n FROM media WHERE tr_state IS NOT NULL GROUP BY tr_state")
+      .all() as { s: string; n: number }[];
+    return {
+      aan: this.cfg.mediaEnabled,
+      bestanden: files.n,
+      bytes: files.bytes,
+      bewaartermijn_dagen: this.cfg.mediaRetentionDays,
+      transcriptie: {
+        aan: this.transcribing,
+        model: this.transcribing ? this.cfg.transcribeModel : undefined,
+        per_status: Object.fromEntries(by.map((r) => [r.s, r.n])),
+      },
+    };
+  }
+}

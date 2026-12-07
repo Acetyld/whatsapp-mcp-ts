@@ -1,0 +1,99 @@
+import path from "node:path";
+
+export type Config = {
+  dataDir: string;
+  port: number;
+  bindHost: string;
+  /** Host headers that may reach /mcp (DNS rebinding guard). Empty = any. */
+  allowedHosts: string[];
+  /** Bearer token Bifrost sends. Required. */
+  token: string;
+  /** Own number in international format, digits only; used for the pairing code. */
+  ownNumber: string;
+  retentionDays: number;
+  sendMaxPerHour: number;
+  approvalTtlMinutes: number;
+  logLevel: string;
+  baileysLogLevel: string;
+  /** Mark the account unavailable after connecting, so the phone keeps its notifications. */
+  presenceUnavailable: boolean;
+  /** Alarm when nothing arrived for this many minutes while connected (0 = off). */
+  silenceAlarmMinutes: number;
+  /** Download photos and voice messages when they arrive (never sends a read receipt). */
+  mediaEnabled: boolean;
+  mediaImageMaxBytes: number;
+  mediaVoiceMaxBytes: number;
+  /** Downloaded files are deleted after this many days; the transcription stays with the message. */
+  mediaRetentionDays: number;
+  /** OpenAI-compatible speech-to-text endpoint (base URL such as http://whisper:8000/v1). Empty = no transcription. */
+  transcribeUrl: string;
+  transcribeModel: string;
+  transcribeToken: string;
+  /** ISO language hint for the transcription, empty = let the model detect it. */
+  transcribeLanguage: string;
+  transcribeTimeoutSeconds: number;
+  /** Longer voice messages are stored but not transcribed. */
+  transcribeMaxSeconds: number;
+};
+
+function int(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return n;
+}
+
+function bool(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  return ["1", "true", "yes", "on"].includes(raw.toLowerCase());
+}
+
+export function loadConfig(): Config {
+  const token = process.env.WA_MCP_TOKEN ?? "";
+  if (token.length < 32) {
+    throw new Error("WA_MCP_TOKEN is missing or shorter than 32 characters");
+  }
+  const ownNumber = (process.env.WA_OWN_NUMBER ?? "").replace(/\D/g, "");
+  const transcribeUrl = (process.env.WA_TRANSCRIBE_URL ?? "").trim().replace(/\/+$/, "");
+  if (transcribeUrl) {
+    let proto = "";
+    try {
+      proto = new URL(transcribeUrl).protocol;
+    } catch {
+      /* reported below */
+    }
+    if (proto !== "http:" && proto !== "https:") throw new Error("WA_TRANSCRIBE_URL must be an http(s) URL");
+  }
+  return {
+    dataDir: path.resolve(process.env.DATA_DIR ?? "./data"),
+    port: int("PORT", 47830, 1, 65535),
+    bindHost: process.env.BIND_HOST ?? "0.0.0.0",
+    allowedHosts: (process.env.WA_MCP_HOSTS ?? "")
+      .split(",")
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean),
+    token,
+    ownNumber,
+    retentionDays: int("WA_RETENTION_DAYS", 90, 1, 3650),
+    sendMaxPerHour: int("WA_SEND_MAX_PER_HOUR", 20, 1, 500),
+    approvalTtlMinutes: int("WA_APPROVAL_TTL_MINUTES", 30, 1, 240),
+    logLevel: process.env.LOG_LEVEL ?? "info",
+    baileysLogLevel: process.env.BAILEYS_LOG_LEVEL ?? "error",
+    presenceUnavailable: bool("WA_PRESENCE_UNAVAILABLE", true),
+    silenceAlarmMinutes: int("WA_SILENCE_ALARM_MINUTES", 360, 0, 100000),
+    mediaEnabled: bool("WA_MEDIA_ENABLED", true),
+    mediaImageMaxBytes: int("WA_MEDIA_IMAGE_MAX_MB", 5, 1, 50) * 1024 * 1024,
+    mediaVoiceMaxBytes: int("WA_MEDIA_VOICE_MAX_MB", 10, 1, 50) * 1024 * 1024,
+    mediaRetentionDays: int("WA_MEDIA_RETENTION_DAYS", 7, 1, 365),
+    transcribeUrl,
+    transcribeModel: process.env.WA_TRANSCRIBE_MODEL?.trim() || "whisper-large-v3-turbo",
+    transcribeToken: process.env.WA_TRANSCRIBE_TOKEN?.trim() ?? "",
+    transcribeLanguage: (process.env.WA_TRANSCRIBE_LANGUAGE ?? "nl").trim(),
+    transcribeTimeoutSeconds: int("WA_TRANSCRIBE_TIMEOUT_SECONDS", 600, 5, 1800),
+    transcribeMaxSeconds: int("WA_TRANSCRIBE_MAX_SECONDS", 600, 10, 7200),
+  };
+}
