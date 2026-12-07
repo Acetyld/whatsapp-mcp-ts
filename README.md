@@ -34,8 +34,12 @@ messages freely, send only after the user said yes in the chat. Started as a for
 
 ## Tools
 
-Read: `status`, `chats`, `berichten`, `zoek_berichten`, `bericht_context`, `zoek_contacten`, `groep_info`.
+Read: `status`, `chats`, `berichten`, `zoek_berichten`, `bericht_context`, `zoek_contacten`, `groep_info`, `media_ophalen`.
 Pairing: `koppelen`. Sending: `stuur_bericht`, `akkoord_geven`, `akkoord_intrekken`, `akkoord_status`.
+
+## Photos and voice messages
+
+Incoming photos and voice messages are downloaded right away (CDN links expire) into `DATA_DIR/media`, mode 0600. Downloading sends no read receipt. Voice messages are transcribed through any OpenAI-compatible `/audio/transcriptions` endpoint (for example Groq with `whisper-large-v3-turbo`) and the transcription is written to the message text, so it shows up in `berichten` and in search. `media_ophalen` returns a photo as an image, or a voice message as its transcription (plus audio with `audio: true`). Files are removed after `WA_MEDIA_RETENTION_DAYS` or when the message is deleted for everyone, the transcription stays. Failed transcriptions are retried (max 5 attempts). Without `WA_TRANSCRIBE_URL` the files are kept and transcribed once an endpoint is set.
 
 ## Configuration
 
@@ -51,6 +55,14 @@ Pairing: `koppelen`. Sending: `stuur_bericht`, `akkoord_geven`, `akkoord_intrekk
 | `WA_APPROVAL_TTL_MINUTES` | `30` | |
 | `WA_PRESENCE_UNAVAILABLE` | `true` | Set presence unavailable after connecting |
 | `WA_SILENCE_ALARM_MINUTES` | `360` | `status` warns when nothing arrived this long |
+| `WA_MEDIA_ENABLED` | `true` | Download photos and voice messages |
+| `WA_MEDIA_IMAGE_MAX_MB` / `WA_MEDIA_VOICE_MAX_MB` | `5` / `10` | Larger files are skipped |
+| `WA_MEDIA_RETENTION_DAYS` | `7` | File retention, transcription stays |
+| `WA_TRANSCRIBE_URL` | (off) | OpenAI-compatible base URL, like `https://api.groq.com/openai/v1` |
+| `WA_TRANSCRIBE_TOKEN` | | Bearer token for that endpoint |
+| `WA_TRANSCRIBE_MODEL` | `whisper-large-v3-turbo` | |
+| `WA_TRANSCRIBE_LANGUAGE` | `nl` | Empty for auto-detect |
+| `WA_TRANSCRIBE_TIMEOUT_SECONDS` / `WA_TRANSCRIBE_MAX_SECONDS` | `180` / `900` | Longer voice messages are stored, not transcribed |
 | `LOG_LEVEL` / `BAILEYS_LOG_LEVEL` | `info` / `error` | |
 | `TZ` | `Europe/Amsterdam` | Times in tool input and output |
 

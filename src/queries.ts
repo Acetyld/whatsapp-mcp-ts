@@ -60,6 +60,10 @@ export type MessageOut = {
   soort: string;
   tekst: string | null;
   bestand?: string;
+  /** A photo or voice message that is stored: fetch it with media_ophalen. */
+  media?: { bytes: number; soort: string; transcriptie?: string };
+  /** The text of this voice message is a machine transcription and can contain mistakes. */
+  getranscribeerd?: boolean;
   citeert?: { id: string; tekst: string | null };
   bewerkt?: boolean;
   verwijderd?: boolean;
@@ -93,6 +97,7 @@ export class Queries {
       const q = this.store.getMessageRow(id);
       if (q) quoted.set(id, q);
     }
+    const media = this.store.mediaFor(rows);
     const names = new Map<string, string>();
     const nameOf = (jid: string | null, fromMe: boolean): string => {
       if (fromMe) return "ik";
@@ -115,6 +120,13 @@ export class Queries {
         out.chat_jid = r.chat_jid;
       }
       if (r.file_name) out.bestand = r.file_name;
+      const m = media.get(`${r.id}:${r.from_me}`);
+      if (m && !r.deleted_at) {
+        out.media = { bytes: m.bytes, soort: m.mime?.split(";")[0]?.trim() || r.kind };
+        if (m.tr_state) out.media.transcriptie = m.tr_state;
+      }
+      // A voice message has no caption: its text is a machine transcription, so say so.
+      if ((r.kind === "voice" || r.kind === "audio") && r.text && !r.deleted_at) out.getranscribeerd = true;
       if (r.quoted_id) out.citeert = { id: r.quoted_id, tekst: preview(quoted.get(r.quoted_id) ?? null) };
       if (r.edited_at) out.bewerkt = true;
       if (r.deleted_at) out.verwijderd = true;

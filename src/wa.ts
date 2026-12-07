@@ -21,6 +21,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import type { Logger } from "./log.ts";
+import type { MediaStore } from "./media.ts";
 import { describeContent, parseMessage, toSeconds } from "./parse.ts";
 import type { Store } from "./store.ts";
 
@@ -60,6 +61,8 @@ export class WhatsApp {
   me: { jid: string | null; lid: string | null; name: string | null } = { jid: null, lid: null, name: null };
   isOnline: boolean | null = null;
   lastInboundAt: number | null = null;
+  /** Downloads photos and voice messages (and transcribes the voice ones). Set by main.ts. */
+  media: MediaStore | null = null;
   private closeAuth: (() => void) | null = null;
   private pairing: {
     number: string;
@@ -174,7 +177,13 @@ export class WhatsApp {
     });
     this.on(sock, "messages.delete", (d) => {
       if ("all" in d) this.store.deleteChat(d.jid);
-      else for (const k of d.keys) if (k.id) this.store.applyRevoke(k.id, Math.floor(Date.now() / 1000));
+      else {
+        for (const k of d.keys) {
+          if (!k.id) continue;
+          this.store.applyRevoke(k.id, Math.floor(Date.now() / 1000));
+          this.media?.remove(k.id);
+        }
+      }
     });
     this.on(sock, "chats.upsert", (chats) => this.onChats(chats));
     this.on(sock, "chats.update", (chats) => this.onChats(chats));
@@ -310,6 +319,8 @@ export class WhatsApp {
             if (this.store.saveMessage(p, msg)) {
               stored++;
               if (!p.fromMe) this.markInbound(p.ts);
+              // Fire and forget: the queue inside MediaStore does the work, one file at a time.
+              this.media?.handle(p, msg);
             }
             break;
           case "edit":
@@ -317,6 +328,7 @@ export class WhatsApp {
             break;
           case "revoke":
             this.store.applyRevoke(p.targetId, p.ts);
+            this.media?.remove(p.targetId);
             break;
           case "reaction":
             this.store.applyReaction(p.targetId, p.reactorJid, p.emoji, p.ts);
@@ -336,6 +348,7 @@ export class WhatsApp {
       if (!key.id) continue;
       if (update.messageStubType === WAMessageStubType.REVOKE && update.message === null) {
         this.store.applyRevoke(key.id, Math.floor(Date.now() / 1000));
+        this.media?.remove(key.id);
         continue;
       }
       const edited = update.message?.editedMessage?.message;

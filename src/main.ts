@@ -4,6 +4,7 @@ import { openDb } from "./db.ts";
 import { startHttp } from "./http.ts";
 import { Lease } from "./lease.ts";
 import { makeLogger } from "./log.ts";
+import { MediaStore } from "./media.ts";
 import { Queries } from "./queries.ts";
 import { Store } from "./store.ts";
 import { buildServer } from "./tools.ts";
@@ -22,7 +23,9 @@ await lease.acquire(90_000, (m) => log.warn(m));
 const approvals = new Approvals(store, { ttlMinutes: cfg.approvalTtlMinutes, maxPerHour: cfg.sendMaxPerHour });
 approvals.expireAllOnStart();
 const queries = new Queries(store);
+const media = new MediaStore(cfg, store, log);
 const wa = new WhatsApp(cfg, store, log);
+wa.media = media;
 
 let httpServer: import("node:http").Server | null = null;
 let shuttingDown = false;
@@ -51,17 +54,22 @@ function prune(): void {
   try {
     const r = store.prune(cfg.retentionDays);
     if (r.messages || r.reactions || r.proposals) log.info(r, "retention prune");
+    const m = media.prune();
+    if (m.files) log.info(m, "media prune");
   } catch (err) {
     log.error({ err: (err as Error).message }, "retention prune failed");
   }
 }
 prune();
 setInterval(prune, 6 * 3600 * 1000).unref();
+// Voice messages whose transcription did not happen yet (restart, endpoint down): try again.
+media.retryPending();
+setInterval(() => media.retryPending(), 10 * 60 * 1000).unref();
 
 httpServer = startHttp(
   cfg,
   log,
-  () => buildServer({ cfg, wa, queries, approvals, log }),
+  () => buildServer({ cfg, wa, queries, approvals, media, log }),
   () => ({
     state: wa.state,
     silentMinutes: wa.lastInboundAt ? Math.floor((Date.now() / 1000 - wa.lastInboundAt) / 60) : null,

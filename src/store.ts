@@ -345,6 +345,20 @@ export class Store {
     return out;
   }
 
+  /** Stored photo/voice files for these messages, keyed "id:from_me". */
+  mediaFor(rows: { id: string; from_me: number }[]): Map<string, { bytes: number; mime: string | null; tr_state: string | null }> {
+    const out = new Map<string, { bytes: number; mime: string | null; tr_state: string | null }>();
+    const ids = [...new Set(rows.filter((r) => r.id).map((r) => r.id))];
+    if (!ids.length) return out;
+    const found = this.db
+      .prepare(
+        `SELECT message_id, from_me, bytes, mime, tr_state FROM media WHERE message_id IN (${ids.map(() => "?").join(",")})`,
+      )
+      .all(...ids) as { message_id: string; from_me: number; bytes: number; mime: string | null; tr_state: string | null }[];
+    for (const f of found) out.set(`${f.message_id}:${f.from_me}`, { bytes: f.bytes, mime: f.mime, tr_state: f.tr_state });
+    return out;
+  }
+
   // ---------- groups ----------
 
   getGroupMeta<T>(jid: string, maxAgeSeconds: number): T | null {

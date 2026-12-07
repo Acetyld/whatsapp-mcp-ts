@@ -19,6 +19,21 @@ export type Config = {
   presenceUnavailable: boolean;
   /** Alarm when nothing arrived for this many minutes while connected (0 = off). */
   silenceAlarmMinutes: number;
+  /** Download photos and voice messages when they arrive (never sends a read receipt). */
+  mediaEnabled: boolean;
+  mediaImageMaxBytes: number;
+  mediaVoiceMaxBytes: number;
+  /** Downloaded files are deleted after this many days; the transcription stays with the message. */
+  mediaRetentionDays: number;
+  /** OpenAI-compatible speech-to-text endpoint (base URL such as http://whisper:8000/v1). Empty = no transcription. */
+  transcribeUrl: string;
+  transcribeModel: string;
+  transcribeToken: string;
+  /** ISO language hint for the transcription, empty = let the model detect it. */
+  transcribeLanguage: string;
+  transcribeTimeoutSeconds: number;
+  /** Longer voice messages are stored but not transcribed. */
+  transcribeMaxSeconds: number;
 };
 
 function int(name: string, fallback: number, min: number, max: number): number {
@@ -43,6 +58,16 @@ export function loadConfig(): Config {
     throw new Error("WA_MCP_TOKEN is missing or shorter than 32 characters");
   }
   const ownNumber = (process.env.WA_OWN_NUMBER ?? "").replace(/\D/g, "");
+  const transcribeUrl = (process.env.WA_TRANSCRIBE_URL ?? "").trim().replace(/\/+$/, "");
+  if (transcribeUrl) {
+    let proto = "";
+    try {
+      proto = new URL(transcribeUrl).protocol;
+    } catch {
+      /* reported below */
+    }
+    if (proto !== "http:" && proto !== "https:") throw new Error("WA_TRANSCRIBE_URL must be an http(s) URL");
+  }
   return {
     dataDir: path.resolve(process.env.DATA_DIR ?? "./data"),
     port: int("PORT", 47830, 1, 65535),
@@ -60,5 +85,15 @@ export function loadConfig(): Config {
     baileysLogLevel: process.env.BAILEYS_LOG_LEVEL ?? "error",
     presenceUnavailable: bool("WA_PRESENCE_UNAVAILABLE", true),
     silenceAlarmMinutes: int("WA_SILENCE_ALARM_MINUTES", 360, 0, 100000),
+    mediaEnabled: bool("WA_MEDIA_ENABLED", true),
+    mediaImageMaxBytes: int("WA_MEDIA_IMAGE_MAX_MB", 5, 1, 50) * 1024 * 1024,
+    mediaVoiceMaxBytes: int("WA_MEDIA_VOICE_MAX_MB", 10, 1, 50) * 1024 * 1024,
+    mediaRetentionDays: int("WA_MEDIA_RETENTION_DAYS", 7, 1, 365),
+    transcribeUrl,
+    transcribeModel: process.env.WA_TRANSCRIBE_MODEL?.trim() || "whisper-large-v3-turbo",
+    transcribeToken: process.env.WA_TRANSCRIBE_TOKEN?.trim() ?? "",
+    transcribeLanguage: (process.env.WA_TRANSCRIBE_LANGUAGE ?? "nl").trim(),
+    transcribeTimeoutSeconds: int("WA_TRANSCRIBE_TIMEOUT_SECONDS", 180, 5, 1800),
+    transcribeMaxSeconds: int("WA_TRANSCRIBE_MAX_SECONDS", 900, 10, 7200),
   };
 }

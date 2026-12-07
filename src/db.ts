@@ -112,6 +112,23 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX proposals_status_idx ON proposals(status, decided_at);
   `,
+  // 2: downloaded photos and voice messages. The transcription of a voice message lives in
+  // messages.text (so search finds spoken words); tr_state tracks how it went.
+  `
+  CREATE TABLE media (
+    message_id TEXT NOT NULL,
+    from_me INTEGER NOT NULL,
+    file TEXT NOT NULL,          -- file name inside DATA_DIR/media
+    mime TEXT,
+    bytes INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    tr_state TEXT,               -- NULL (not a voice message), wacht, klaar, leeg, mislukt, uit
+    tr_attempts INTEGER NOT NULL DEFAULT 0,
+    tr_error TEXT,
+    PRIMARY KEY (message_id, from_me)
+  );
+  CREATE INDEX media_created_idx ON media(created_at);
+  `,
 ];
 
 export function openDb(dataDir: string): DB {
