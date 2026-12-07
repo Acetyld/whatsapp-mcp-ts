@@ -68,6 +68,7 @@ export class WhatsApp {
   } | null = null;
   private groupFetches = new Map<string, Promise<GroupMetadata | null>>();
   private registered = false;
+  private lastQrAt = 0;
   private stopped = false;
 
   constructor(cfg: Config, store: Store, log: Logger) {
@@ -217,14 +218,9 @@ export class WhatsApp {
   }
 
   private onConnection(u: Partial<BaileysEventMap["connection.update"]>): void {
-    if (u.qr && this.pairing && !this.pairing.requested && this.sock) {
-      const p = this.pairing;
-      p.requested = true;
-      this.setState("koppelen");
-      this.sock
-        .requestPairingCode(p.number)
-        .then((code) => p.resolve(code))
-        .catch((err: Error) => p.reject(err));
+    if (u.qr) this.lastQrAt = Date.now();
+    if (u.qr && this.pairing && !this.pairing.requested) {
+      this.sendPairingRequest();
     } else if (u.qr && !this.pairing) {
       // Not asked to pair: do not keep a QR loop running.
       void this.sock?.disconnect();
@@ -338,6 +334,17 @@ export class WhatsApp {
     this.store.setMeta("last_inbound_at", String(t));
   }
 
+  private sendPairingRequest(): void {
+    const p = this.pairing;
+    if (!p || p.requested || !this.sock) return;
+    p.requested = true;
+    this.setState("koppelen");
+    this.sock
+      .requestPairingCode(p.number)
+      .then((code) => p.resolve(code))
+      .catch((err: Error) => p.reject(err));
+  }
+
   /** Ask WhatsApp for an 8-character pairing code for this number. */
   async requestPairing(numberRaw: string): Promise<string> {
     if (this.state === "uitgelogd") await this.resetAuth();
@@ -351,13 +358,21 @@ export class WhatsApp {
     const code = new Promise<string>((resolve, reject) => {
       this.pairing = { number, resolve, reject, requested: false };
     });
-    const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("WhatsApp gaf binnen 30 seconden geen koppelcode")), 30_000).unref(),
-    );
-    if (["closed", "idle"].includes(this.sock.getStatus())) {
-      await this.connect();
+    code.catch(() => {}); // handled through the race below; avoids an unhandled rejection when it is replaced
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("WhatsApp gaf binnen 25 seconden geen koppelcode")), 25_000);
+      timer.unref();
+    });
+    // connect() resolves only once the connection is open, which needs the code first: do not await it.
+    if (["closed", "idle"].includes(this.sock.getStatus())) void this.connect();
+    // Already connected and showing a QR (an earlier attempt): ask right away instead of waiting for the next QR.
+    else if (Date.now() - this.lastQrAt < 60_000) this.sendPairingRequest();
+    try {
+      return await Promise.race([code, timeout]);
+    } finally {
+      clearTimeout(timer);
     }
-    return Promise.race([code, timeout]);
   }
 
   /**
