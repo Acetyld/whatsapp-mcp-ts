@@ -223,6 +223,7 @@ test("media_ophalen: a photo comes back as an image, a voice message as its tran
   assert.equal(voice.tekst, "tot zo");
   assert.equal(voice.getranscribeerd, true);
   assert.equal(voice.media.transcriptie, "klaar");
+  assert.equal(voice.transcriptie, "klaar");
 
   const img = (await client.callTool({ name: "media_ophalen", arguments: { bericht_id: "P1" } })) as any;
   assert.equal(img.isError, undefined);

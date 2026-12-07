@@ -64,6 +64,8 @@ export type MessageOut = {
   media?: { bytes: number; soort: string; transcriptie?: string };
   /** The text of this voice message is a machine transcription and can contain mistakes. */
   getranscribeerd?: boolean;
+  /** Voice messages only: klaar, wacht (not done yet), mislukt, uit (no endpoint), te_lang, leeg or geen_bestand (nothing was stored, so it cannot be transcribed). */
+  transcriptie?: string;
   citeert?: { id: string; tekst: string | null };
   bewerkt?: boolean;
   verwijderd?: boolean;
@@ -126,7 +128,10 @@ export class Queries {
         if (m.tr_state) out.media.transcriptie = m.tr_state;
       }
       // A voice message has no caption: its text is a machine transcription, so say so.
-      if ((r.kind === "voice" || r.kind === "audio") && r.text && !r.deleted_at) out.getranscribeerd = true;
+      if ((r.kind === "voice" || r.kind === "audio") && !r.deleted_at) {
+        if (r.text) out.getranscribeerd = true;
+        out.transcriptie = r.text ? "klaar" : m ? (m.tr_state ?? "wacht") : "geen_bestand";
+      }
       if (r.quoted_id) out.citeert = { id: r.quoted_id, tekst: preview(quoted.get(r.quoted_id) ?? null) };
       if (r.edited_at) out.bewerkt = true;
       if (r.deleted_at) out.verwijderd = true;

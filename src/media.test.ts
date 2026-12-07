@@ -272,3 +272,14 @@ test("the server never sends read receipts", () => {
     assert.doesNotMatch(text, /sendReceipt|chatModify\s*\(/, `${f} must not send receipts`);
   }
 });
+
+test("every voice message shows a transcription state, also without a stored file", async () => {
+  const { arrive, store, q } = setup({ transcribeUrl: "http://stt.test/v1" }, { stt: () => new Response("x", { status: 503 }) });
+  await arrive(VOICE_MSG("S1")); // transcription failed
+  const old = VOICE_MSG("S2"); // arrived before downloads existed
+  store.saveMessage(parseMessage(old) as ParsedMessage, old);
+  const out = q.messages("31612345678@s.whatsapp.net", {}).berichten;
+  assert.equal(out.find((m) => m.id === "S1")!.transcriptie, "mislukt");
+  assert.equal(out.find((m) => m.id === "S2")!.transcriptie, "geen_bestand");
+  assert.equal(out.find((m) => m.id === "S1")!.getranscribeerd, undefined);
+});
