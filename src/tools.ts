@@ -57,7 +57,8 @@ export function buildServer(deps: Deps): McpServer {
       try {
         return await fn(args);
       } catch (err) {
-        log.info({ tool: name, error: (err as Error).message.slice(0, 200) }, "tool error");
+        // The message can hold names and numbers: log only that it happened.
+        log.info({ tool: name, length: (err as Error).message.length }, "tool error");
         return fail((err as Error).message);
       }
     };

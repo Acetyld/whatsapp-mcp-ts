@@ -16,6 +16,7 @@ import makeWASocket, {
   type WAMessage,
   type WASocket,
 } from "baileys";
+import { rmSync } from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import type { Logger } from "./log.ts";
@@ -139,14 +140,14 @@ export class WhatsApp {
     });
     this.sock = sock;
 
-    sock.ev.on("creds.update", async () => {
+    this.on(sock, "creds.update", async () => {
       await auth.saveCreds();
       this.registered = Boolean(auth.state.creds.registered || auth.state.creds.me?.id);
     });
-    sock.ev.on("connection.update", (u) => this.onConnection(u));
-    sock.ev.on("messages.upsert", ({ messages, type }) => this.onMessages(messages, type));
-    sock.ev.on("messages.update", (updates) => this.onMessageUpdates(updates));
-    sock.ev.on("messages.reaction", (list) => {
+    this.on(sock, "connection.update", (u) => this.onConnection(u));
+    this.on(sock, "messages.upsert", ({ messages, type }) => this.onMessages(messages, type));
+    this.on(sock, "messages.update", (updates) => this.onMessageUpdates(updates));
+    this.on(sock, "messages.reaction", (list) => {
       for (const r of list) {
         if (!r.key.id) continue;
         const reactor = r.reaction.key?.fromMe
@@ -156,34 +157,34 @@ export class WhatsApp {
         this.store.applyReaction(r.key.id, reactor, r.reaction.text ?? "", ms ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000));
       }
     });
-    sock.ev.on("messages.delete", (d) => {
+    this.on(sock, "messages.delete", (d) => {
       if ("all" in d) this.store.deleteChat(d.jid);
       else for (const k of d.keys) if (k.id) this.store.applyRevoke(k.id, Math.floor(Date.now() / 1000));
     });
-    sock.ev.on("chats.upsert", (chats) => this.onChats(chats));
-    sock.ev.on("chats.update", (chats) => this.onChats(chats));
-    sock.ev.on("chats.delete", (jids) => jids.forEach((j) => this.store.deleteChat(j)));
-    sock.ev.on("contacts.upsert", (c) => this.store.upsertContacts(c));
-    sock.ev.on("contacts.update", (c) => this.store.upsertContacts(c));
-    sock.ev.on("lid-mapping.update", (m) => this.store.addLidMapping(m.lid, m.pn));
+    this.on(sock, "chats.upsert", (chats) => this.onChats(chats));
+    this.on(sock, "chats.update", (chats) => this.onChats(chats));
+    this.on(sock, "chats.delete", (jids) => jids.forEach((j) => this.store.deleteChat(j)));
+    this.on(sock, "contacts.upsert", (c) => this.store.upsertContacts(c));
+    this.on(sock, "contacts.update", (c) => this.store.upsertContacts(c));
+    this.on(sock, "lid-mapping.update", (m) => this.store.addLidMapping(m.lid, m.pn));
     // History sync: names, chats and LID mappings only. Messages from before the pairing are
     // not stored (privacy choice); new messages arrive through messages.upsert.
-    sock.ev.on("messaging-history.set", (h) => {
+    this.on(sock, "messaging-history.set", (h) => {
       for (const m of h.lidPnMappings ?? []) this.store.addLidMapping(m.lid, m.pn);
       this.store.upsertContacts(h.contacts);
       this.onChats(h.chats);
     });
-    sock.ev.on("groups.upsert", (groups) => {
+    this.on(sock, "groups.upsert", (groups) => {
       for (const g of groups) this.store.setGroupMeta(g.id, g.subject ?? null, g);
     });
-    sock.ev.on("groups.update", (groups) => {
+    this.on(sock, "groups.update", (groups) => {
       for (const g of groups) {
         if (!g.id) continue;
         if (g.subject) this.store.upsertChat(g.id, { name: g.subject });
         this.store.invalidateGroupMeta(g.id);
       }
     });
-    sock.ev.on("group-participants.update", (u) => this.store.invalidateGroupMeta(u.id));
+    this.on(sock, "group-participants.update", (u) => this.store.invalidateGroupMeta(u.id));
 
     if (this.registered) {
       this.setState("verbinden");
@@ -191,6 +192,20 @@ export class WhatsApp {
     } else {
       this.setState("niet_verbonden", "nog niet gekoppeld, gebruik de tool koppelen");
     }
+  }
+
+  /** Every event handler is guarded: one bad event must not take the process (and the login) down. */
+  private on<K extends keyof BaileysEventMap>(sock: WASocket, event: K, fn: (arg: BaileysEventMap[K]) => unknown): void {
+    sock.ev.on(event, (arg: BaileysEventMap[K]) => {
+      const report = (err: unknown) =>
+        this.log.error({ event, error: (err as Error)?.name ?? "Error", code: boomCode(err) }, "event handler failed");
+      try {
+        const r = fn(arg);
+        if (r instanceof Promise) r.catch(report);
+      } catch (err) {
+        report(err);
+      }
+    });
   }
 
   private async connect(): Promise<void> {
@@ -325,7 +340,8 @@ export class WhatsApp {
 
   /** Ask WhatsApp for an 8-character pairing code for this number. */
   async requestPairing(numberRaw: string): Promise<string> {
-    if (this.registered && this.state !== "uitgelogd") {
+    if (this.state === "uitgelogd") await this.resetAuth();
+    if (this.registered) {
       throw new Error("al gekoppeld; ontkoppel eerst op de telefoon (Gekoppelde apparaten) als je opnieuw wilt koppelen");
     }
     const number = numberRaw.replace(/\D/g, "").replace(/^00/, "").replace(/^0(?=6)/, "31");
@@ -338,10 +354,32 @@ export class WhatsApp {
     const timeout = new Promise<never>((_, reject) =>
       setTimeout(() => reject(new Error("WhatsApp gaf binnen 30 seconden geen koppelcode")), 30_000).unref(),
     );
-    if (this.state === "uitgelogd" || ["closed", "idle"].includes(this.sock.getStatus())) {
+    if (["closed", "idle"].includes(this.sock.getStatus())) {
       await this.connect();
     }
     return Promise.race([code, timeout]);
+  }
+
+  /**
+   * After a logout the stored keys are dead and Baileys keeps them: start over with an empty
+   * auth store and a new socket. Messages and contacts stay.
+   */
+  private async resetAuth(): Promise<void> {
+    this.log.info("resetting auth after logout");
+    try {
+      await this.sock?.disconnect();
+    } catch {
+      /* already closed */
+    }
+    this.sock = null;
+    this.closeAuth?.();
+    this.closeAuth = null;
+    for (const f of ["auth.db", "auth.db-wal", "auth.db-shm"]) {
+      rmSync(path.join(this.cfg.dataDir, f), { force: true });
+    }
+    this.registered = false;
+    this.me = { jid: null, lid: null, name: null };
+    await this.start();
   }
 
   ensureConnected(): WASocket {

@@ -197,3 +197,18 @@ test("time parsing is Amsterdam wall-clock time, winter and summer", () => {
   assert.equal(parseTime("1765000000"), 1765000000);
   assert.throws(() => parseTime("gisteren"));
 });
+
+test("a chat update without a timestamp does not make an empty chat visible", () => {
+  const { store, q } = setup();
+  store.upsertChat(PN, { name: "Leeg" });
+  store.upsertChat(PN, { name: "Leeg", archived: false });
+  assert.equal(q.listChats({}).chats.length, 0);
+  assert.equal((store.db.prepare("SELECT last_message_at FROM chats").get() as { last_message_at: number | null }).last_message_at, null);
+});
+
+test("resolveChat falls back to the address book for someone without a chat", () => {
+  const { store, q } = setup();
+  store.upsertContacts([{ id: PN, name: "Nieuwe Collega" }]);
+  assert.equal(q.resolveChat("nieuwe collega"), PN);
+  assert.throws(() => q.resolveChat("onbekende"), /geen chat of contact/);
+});

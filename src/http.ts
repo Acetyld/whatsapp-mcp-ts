@@ -55,12 +55,15 @@ export function startHttp(
   cfg: Config,
   log: Logger,
   makeServer: () => McpServer,
-  health: () => { state: string },
+  health: () => { state: string; silentMinutes: number | null; silenceAlarm: boolean },
 ): http.Server {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     if (url.pathname === "/healthz") {
-      send(res, 200, { ok: true, whatsapp: health().state });
+      // Internal network only; no names or numbers here. Used by the Docker healthcheck and
+      // the gateway's maintenance check (state verbonden, silence alarm).
+      const h = health();
+      send(res, 200, { ok: true, whatsapp: h.state, stil_minuten: h.silentMinutes, stil_alarm: h.silenceAlarm });
       return;
     }
     if (url.pathname !== "/mcp") {

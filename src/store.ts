@@ -129,7 +129,10 @@ export class Store {
             `INSERT INTO chats(jid, name, is_group, last_message_at, archived) VALUES (?, ?, 0, ?, ?)
              ON CONFLICT(jid) DO UPDATE SET
                name = coalesce(chats.name, excluded.name),
-               last_message_at = max(coalesce(chats.last_message_at, 0), coalesce(excluded.last_message_at, 0)),
+               last_message_at = CASE
+                 WHEN excluded.last_message_at IS NULL THEN chats.last_message_at
+                 WHEN chats.last_message_at IS NULL THEN excluded.last_message_at
+                 ELSE max(chats.last_message_at, excluded.last_message_at) END,
                archived = excluded.archived`,
           )
           .run(pn, lidChat.name, lidChat.last_message_at, lidChat.archived);
@@ -209,7 +212,10 @@ export class Store {
         `INSERT INTO chats(jid, name, is_group, last_message_at, archived) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(jid) DO UPDATE SET
            name = coalesce(excluded.name, chats.name),
-           last_message_at = max(coalesce(chats.last_message_at, 0), coalesce(excluded.last_message_at, 0)),
+           last_message_at = CASE
+                 WHEN excluded.last_message_at IS NULL THEN chats.last_message_at
+                 WHEN chats.last_message_at IS NULL THEN excluded.last_message_at
+                 ELSE max(chats.last_message_at, excluded.last_message_at) END,
            archived = coalesce(?, chats.archived)`,
       )
       .run(

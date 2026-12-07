@@ -182,7 +182,17 @@ export class Queries {
     const exact = found.filter((c) => c.naam.toLowerCase() === s.toLowerCase());
     if (exact.length === 1) return exact[0]!.chat_jid;
     if (found.length === 1) return found[0]!.chat_jid;
-    if (!found.length) throw new Error(`geen chat gevonden voor "${s}"`);
+    if (!found.length) {
+      // No chat yet (someone you never wrote to): fall back to the address book.
+      const contacts = this.searchContacts(s, 6).contacten;
+      const exactContact = contacts.filter((c) => c.naam.toLowerCase() === s.toLowerCase());
+      if (exactContact.length === 1) return exactContact[0]!.jid;
+      if (contacts.length === 1) return contacts[0]!.jid;
+      if (!contacts.length) throw new Error(`geen chat of contact gevonden voor "${s}"`);
+      throw new Error(
+        `meerdere contacten passen bij "${s}": ${contacts.map((c) => `${c.naam} (${c.jid})`).join("; ")}. Gebruik de jid.`,
+      );
+    }
     throw new Error(
       `meerdere chats passen bij "${s}": ${found.map((c) => `${c.naam} (${c.chat_jid})`).join("; ")}. Gebruik de chat_jid.`,
     );

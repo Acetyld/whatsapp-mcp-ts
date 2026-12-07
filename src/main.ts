@@ -62,7 +62,15 @@ httpServer = startHttp(
   cfg,
   log,
   () => buildServer({ cfg, wa, queries, approvals, log }),
-  () => ({ state: wa.state }),
+  () => ({
+    state: wa.state,
+    silentMinutes: wa.lastInboundAt ? Math.floor((Date.now() / 1000 - wa.lastInboundAt) / 60) : null,
+    silenceAlarm:
+      cfg.silenceAlarmMinutes > 0 &&
+      wa.state === "verbonden" &&
+      wa.lastInboundAt !== null &&
+      Date.now() / 1000 - wa.lastInboundAt > cfg.silenceAlarmMinutes * 60,
+  }),
 );
 
 process.on("SIGTERM", () => void shutdown(0, "SIGTERM"));
