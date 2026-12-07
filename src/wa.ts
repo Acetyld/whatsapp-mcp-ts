@@ -56,7 +56,10 @@ export class WhatsApp {
   readonly log: Logger;
   sock: WASocket | null = null;
   /** On-demand history requests to the phone, by their request id: what came back so far. */
-  private historyRequests = new Map<string, { chat: string; stored: number; received: number; done: () => void }>();
+  private historyRequests = new Map<
+    string,
+    { chat: string; stored: number; received: number; media: boolean; voiceLeft: number; voiceSkipped: number; done: () => void }
+  >();
   state: ConnState = "gestart";
   stateSince = Date.now();
   lastError: string | null = null;
@@ -201,6 +204,10 @@ export class WhatsApp {
       this.onChats(h.chats);
       // The answer to our own geschiedenis_ophalen request: store its messages (only that chat).
       const req = h.peerDataRequestSessionId ? this.historyRequests.get(h.peerDataRequestSessionId) : undefined;
+      this.log.info(
+        { messages: h.messages?.length ?? 0, chats: h.chats?.length ?? 0, onDemand: Boolean(h.peerDataRequestSessionId), ours: Boolean(req) },
+        "history sync",
+      );
       if (req) {
         for (const msg of h.messages ?? []) {
           req.received++;
@@ -209,7 +216,16 @@ export class WhatsApp {
             if (p.type !== "message" || this.store.canonical(p.chatJid, p.chatAlt) !== req.chat) continue;
             if (this.store.saveMessage(p, msg)) {
               req.stored++;
-              this.media?.handle(p, msg);
+              // Old history can be huge: media only when asked, and only a few voice messages transcribed.
+              if (req.media) {
+                const voice = p.kind === "voice" || p.kind === "audio";
+                const transcribe = !voice || req.voiceLeft > 0;
+                if (voice) {
+                  if (transcribe) req.voiceLeft--;
+                  else req.voiceSkipped++;
+                }
+                this.media?.handle(p, msg, { transcribe });
+              }
             }
           } catch {
             // One unreadable message must not drop the rest.
@@ -244,7 +260,12 @@ export class WhatsApp {
    * (WhatsApp's on-demand history sync). The phone must be online. Resolves with what was stored,
    * or after `waitMs` when no answer came.
    */
-  async fetchHistory(chat: string, count: number, waitMs = 30_000): Promise<{ gevraagd: number; ontvangen: number; opgeslagen: number; antwoord: boolean }> {
+  async fetchHistory(
+    chat: string,
+    count: number,
+    opts: { media?: boolean; voiceMax?: number; waitMs?: number } = {},
+  ): Promise<{ gevraagd: number; ontvangen: number; opgeslagen: number; antwoord: boolean; spraak_overgeslagen: number }> {
+    const waitMs = opts.waitMs ?? 30_000;
     if (!this.sock || this.state !== "verbonden") throw new Error("niet verbonden met WhatsApp");
     const anchor = this.store.db
       .prepare(
@@ -256,7 +277,15 @@ export class WhatsApp {
     let answered = false;
     let finish!: () => void;
     const answer = new Promise<void>((resolve) => (finish = resolve));
-    const entry = { chat, stored: 0, received: 0, done: () => ((answered = true), finish()) };
+    const entry = {
+      chat,
+      stored: 0,
+      received: 0,
+      media: opts.media ?? false,
+      voiceLeft: opts.voiceMax ?? 25,
+      voiceSkipped: 0,
+      done: () => ((answered = true), finish()),
+    };
     const id = await this.sock.fetchMessageHistory(
       count,
       { remoteJid: chat, fromMe: anchor.from_me === 1, id: anchor.id },
@@ -266,7 +295,13 @@ export class WhatsApp {
     await Promise.race([answer, new Promise((r) => setTimeout(r, waitMs))]);
     // A late answer is still stored; forget the request after a while.
     setTimeout(() => this.historyRequests.delete(id), 5 * 60_000).unref();
-    return { gevraagd: count, ontvangen: entry.received, opgeslagen: entry.stored, antwoord: answered };
+    return {
+      gevraagd: count,
+      ontvangen: entry.received,
+      opgeslagen: entry.stored,
+      antwoord: answered,
+      spraak_overgeslagen: entry.voiceSkipped,
+    };
   }
 
   private on<K extends keyof BaileysEventMap>(sock: WASocket, event: K, fn: (arg: BaileysEventMap[K]) => unknown): void {

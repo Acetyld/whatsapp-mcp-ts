@@ -372,3 +372,35 @@ test("backfill fetches stored messages that have no file yet, and transcribes vo
   store.saveMessage(parseMessage(old) as ParsedMessage, old);
   assert.equal(media.backfill(), 0);
 });
+
+test("a voice message handled with transcribe false is skipped until asked, then transcribed", async () => {
+  const { media, store, calls } = setup({ transcribeUrl: "http://stt.test/v1" });
+  const m = VOICE_MSG("SK1");
+  const p = parseMessage(m) as ParsedMessage;
+  store.saveMessage(p, m);
+  media.handle(p, m, { transcribe: false });
+  await media.idle();
+  assert.equal(calls.length, 0);
+  assert.equal(media.getRow("SK1", 0)!.tr_state, "overgeslagen");
+  // retryPending leaves skipped ones alone.
+  media.retryPending();
+  await media.idle();
+  assert.equal(calls.length, 0);
+  assert.equal(media.skippedVoice("31612345678@s.whatsapp.net").length, 1);
+  assert.equal(media.transcribeSkipped("31612345678@s.whatsapp.net", 10), 1);
+  await media.idle();
+  assert.equal(media.getRow("SK1", 0)!.tr_state, "klaar");
+  assert.equal(media.skippedVoice("31612345678@s.whatsapp.net").length, 0);
+});
+
+test("transcribeNow does one skipped voice message", async () => {
+  const { media, store } = setup({ transcribeUrl: "http://stt.test/v1" });
+  const m = VOICE_MSG("SK2");
+  const p = parseMessage(m) as ParsedMessage;
+  store.saveMessage(p, m);
+  media.handle(p, m, { transcribe: false });
+  await media.idle();
+  assert.equal(media.transcribeNow("SK2", 0), "wacht");
+  await media.idle();
+  assert.equal(media.getRow("SK2", 0)!.tr_state, "klaar");
+});

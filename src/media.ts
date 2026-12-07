@@ -34,7 +34,10 @@ export type MediaRow = {
   tr_error: string | null;
 };
 
-/** What the transcription of a voice message can be: wacht, klaar, leeg (no speech), mislukt, uit, te_lang. */
+/**
+ * What the transcription of a voice message can be: wacht, klaar, leeg (no speech), mislukt, uit,
+ * te_lang, or overgeslagen (left out on purpose, for example old history: transcribeNow does it).
+ */
 export const MAX_TRANSCRIBE_ATTEMPTS = 5;
 
 const EXT: Record<string, string> = {
@@ -160,11 +163,54 @@ export class MediaStore {
   }
 
   /** Called for every newly stored message. Never throws and never blocks the message loop. */
-  handle(p: ParsedMessage, msg: WAMessage): void {
+  handle(p: ParsedMessage, msg: WAMessage, opts: { transcribe?: boolean } = {}): void {
     if (!this.cfg.mediaEnabled) return;
     const plan = mediaPlan(p, msg);
     if (!plan) return;
-    this.enqueue(() => this.fetchOne(p, msg, plan));
+    this.enqueue(() => this.fetchOne(p, msg, plan, opts.transcribe ?? true));
+  }
+
+  /**
+   * Transcribe one stored voice message now, also one that was skipped on purpose (overgeslagen).
+   * Returns the state it is in afterwards.
+   */
+  transcribeNow(messageId: string, fromMe: number): string {
+    if (!this.transcribing) throw new Error("transcriptie staat uit op deze server");
+    const row = this.getRow(messageId, fromMe);
+    if (!row || row.tr_state === null) throw new Error("geen spraakbericht met een bewaard bestand");
+    if (row.tr_state === "klaar") return "klaar";
+    if (!existsSync(path.join(this.dir, path.basename(row.file)))) throw new Error("het audiobestand is niet meer bewaard");
+    this.db.prepare("UPDATE media SET tr_state = 'wacht', tr_attempts = 0 WHERE message_id = ? AND from_me = ?").run(messageId, fromMe);
+    this.enqueueTranscription({ ...row, tr_state: "wacht", tr_attempts: 0 });
+    return "wacht";
+  }
+
+  /** Voice messages of one chat that were skipped on purpose and still have their file. */
+  skippedVoice(chatJid: string): MediaRow[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT x.* FROM media x JOIN messages m ON m.id = x.message_id AND m.from_me = x.from_me
+           WHERE m.chat_jid = ? AND x.tr_state = 'overgeslagen' AND m.deleted_at IS NULL ORDER BY m.ts DESC`,
+        )
+        .all(chatJid) as MediaRow[]
+    ).filter((r) => existsSync(path.join(this.dir, path.basename(r.file))));
+  }
+
+  /** Queue skipped voice messages of a chat for transcription (newest first). Returns how many. */
+  transcribeSkipped(chatJid: string, max: number): number {
+    if (!this.transcribing) throw new Error("transcriptie staat uit op deze server");
+    const rows = this.skippedVoice(chatJid).slice(0, max);
+    for (const r of rows) {
+      this.db.prepare("UPDATE media SET tr_state = 'wacht', tr_attempts = 0 WHERE message_id = ? AND from_me = ?").run(r.message_id, r.from_me);
+      this.enqueueTranscription({ ...r, tr_state: "wacht", tr_attempts: 0 });
+    }
+    return rows.length;
+  }
+
+  /** Voice messages waiting for a transcription: a guard against queueing a whole archive. */
+  pendingTranscriptions(): number {
+    return (this.db.prepare("SELECT count(*) AS n FROM media WHERE tr_state = 'wacht'").get() as { n: number }).n;
   }
 
   private limitFor(kind: MediaKind): number {
@@ -173,7 +219,7 @@ export class MediaStore {
     return this.cfg.mediaVoiceMaxBytes;
   }
 
-  private async fetchOne(p: ParsedMessage, msg: WAMessage, plan: MediaPlan): Promise<void> {
+  private async fetchOne(p: ParsedMessage, msg: WAMessage, plan: MediaPlan, transcribe: boolean): Promise<void> {
     const limit = this.limitFor(plan.kind);
     if (plan.declaredBytes > limit) {
       this.log.info({ kind: plan.kind, bytes: plan.declaredBytes }, "media skipped, too large");
@@ -196,7 +242,8 @@ export class MediaStore {
     writeFileSync(path.join(this.dir, file), buf, { mode: 0o600 });
     let state: string | null = null;
     if (plan.kind === "voice") {
-      if (!this.transcribing) state = "uit";
+      if (!transcribe) state = "overgeslagen";
+      else if (!this.transcribing) state = "uit";
       else if (plan.seconds > this.cfg.transcribeMaxSeconds) state = "te_lang";
       else state = "wacht";
     }

@@ -98,6 +98,7 @@ test("tools are listed with read-only hints and instructions", async () => {
     "groep_info",
     "koppelen",
     "media_ophalen",
+    "spraak_transcriberen",
     "status",
     "stuur_bericht",
     "zoek_berichten",

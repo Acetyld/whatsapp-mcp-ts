@@ -166,6 +166,7 @@ async function main(): Promise<void> {
   const chat = arg("chat");
   const namesFile = arg("names");
   const dry = process.argv.includes("--dry");
+  const voiceMaxArg = arg("voice-max");
   if (!dir || !chat || !namesFile) throw new Error("gebruik: --dir <map> --chat <jid> --names <names.json> [--dry]");
   const { openDb } = await import("./db.ts");
   const { Store } = await import("./store.ts");
@@ -181,6 +182,18 @@ async function main(): Promise<void> {
       .get(chat) as { ts: number | null }
   ).ts;
   const planned = firstLive === null ? all : all.filter((x) => x.p.ts < firstLive);
+  // Guard: a long chat can hold thousands of voice messages, days of CPU to transcribe. Above
+  // VOICE_LIMIT the import refuses until --voice-max says how many (the newest) to transcribe;
+  // the rest are stored as overgeslagen and can be transcribed one by one with media_ophalen.
+  const VOICE_LIMIT = 500;
+  const voices = planned.filter((x) => x.p.kind === "voice" && x.media && !x.deleted);
+  if (voiceMaxArg === undefined && voices.length > VOICE_LIMIT) {
+    throw new Error(
+      `${voices.length} spraakberichten, meer dan ${VOICE_LIMIT}: geef --voice-max <aantal> (de nieuwste worden getranscribeerd, de rest overgeslagen; ongeveer 10 s per bericht)`,
+    );
+  }
+  const voiceMax = voiceMaxArg === undefined ? voices.length : Math.max(0, Number(voiceMaxArg) || 0);
+  const transcribeIds = new Set(voices.slice(Math.max(0, voices.length - voiceMax)).map((x) => x.p.id));
   const missing = planned.filter((x) => x.media && !existsSync(path.join(dir, x.media))).length;
   const summary = {
     in_export: msgs.length,
@@ -193,6 +206,8 @@ async function main(): Promise<void> {
     spraakberichten: planned.filter((x) => x.p.kind === "voice").length,
     videos: planned.filter((x) => x.p.kind === "video").length,
     bestanden_ontbreken: missing,
+    spraak_transcriberen: transcribeIds.size,
+    spraak_overslaan: voices.length - transcribeIds.size,
     documenten: planned.filter((x) => x.p.kind === "document").length,
     verwijderd: planned.filter((x) => x.deleted).length,
     bewerkt: planned.filter((x) => x.edited).length,
@@ -226,7 +241,15 @@ async function main(): Promise<void> {
              ON CONFLICT(message_id, from_me) DO NOTHING`,
           )
           // Voice messages wait for the running server, which transcribes 'wacht' rows at start and every 10 minutes.
-          .run(x.p.id, x.p.fromMe ? 1 : 0, file, x.p.mediaType, statSync(src).size, now, x.p.kind === "voice" ? "wacht" : null);
+          .run(
+            x.p.id,
+            x.p.fromMe ? 1 : 0,
+            file,
+            x.p.mediaType,
+            statSync(src).size,
+            now,
+            x.p.kind === "voice" ? (transcribeIds.has(x.p.id) ? "wacht" : "overgeslagen") : null,
+          );
         stored++;
       }
     }
