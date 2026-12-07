@@ -62,6 +62,14 @@ export function ftsQuery(input: string): string | null {
   return words.map((w) => `"${w}"*`).join(" ");
 }
 
+/** WhatsApp sends some names masked, like "+31∙∙∙∙∙∙∙19": useless as a name. */
+export function realName(name: string | null | undefined): string | null {
+  if (!name) return null;
+  const n = name.trim();
+  if (!n || n.includes("\u2219") || n.includes("\u2022")) return null;
+  return n;
+}
+
 function now(): number {
   return Math.floor(Date.now() / 1000);
 }
@@ -79,6 +87,8 @@ export function phoneFromJid(jid: string): string | null {
 
 export class Store {
   readonly db: DB;
+  /** Own phone-number jid, once connected: its chat is "Bericht aan jezelf". */
+  ownJid: string | null = null;
 
   constructor(db: DB) {
     this.db = db;
@@ -193,7 +203,11 @@ export class Store {
         if (lid && pn) this.addLidMapping(lid, pn);
         const target = pn ?? lid ?? id;
         if (!target || isJidGroup(target)) continue;
-        stmt.run(target, c.name || null, c.notify || null, c.verifiedName || null, now());
+        const name = realName(c.name);
+        const notify = realName(c.notify);
+        const verified = realName(c.verifiedName);
+        if (!name && !notify && !verified) continue;
+        stmt.run(target, name, notify, verified, now());
       }
     })();
   }
@@ -220,7 +234,7 @@ export class Store {
       )
       .run(
         jid,
-        fields.name || null,
+        realName(fields.name),
         isJidGroup(jid) ? 1 : 0,
         fields.lastMessageAt ?? null,
         fields.archived ? 1 : 0,
@@ -360,6 +374,7 @@ export class Store {
   nameFor(jid: string | null): string | null {
     if (!jid) return null;
     if (jid === "me") return "ik";
+    if (this.ownJid && (jid === this.ownJid || this.pnForLid(jid) === this.ownJid)) return "ik (bericht aan jezelf)";
     if (isJidGroup(jid)) {
       const row = this.db
         .prepare("SELECT coalesce(c.name, g.subject) AS n FROM (SELECT ? AS jid) x LEFT JOIN chats c ON c.jid = x.jid LEFT JOIN group_meta g ON g.jid = x.jid")
@@ -374,7 +389,7 @@ export class Store {
       )
       .get(...aliases) as { name: string | null; verified_name: string | null; notify: string | null } | undefined;
     const chat = this.db.prepare("SELECT name FROM chats WHERE jid = ?").get(jid) as { name: string | null } | undefined;
-    return row?.name || row?.verified_name || chat?.name || row?.notify || null;
+    return realName(row?.name) || realName(row?.verified_name) || realName(chat?.name) || realName(row?.notify) || null;
   }
 
   /** Name, phone number (when known) and jid of a person or group, for tool output. */

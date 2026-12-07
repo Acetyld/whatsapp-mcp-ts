@@ -219,3 +219,11 @@ test("a chat without messages is found by search but not listed by default", () 
   assert.equal(q.listChats({}).chats.length, 0);
   assert.equal(q.listChats({ zoek: "stille" }).chats[0]!.chat_jid, PN);
 });
+
+test("masked names from WhatsApp are ignored, own chat is named", () => {
+  const { store } = setup();
+  store.upsertContacts([{ id: PN, name: "+31∙∙∙∙∙∙∙78", notify: "Jan" }]);
+  assert.equal(store.nameFor(PN), "Jan");
+  store.ownJid = PN;
+  assert.equal(store.nameFor(PN), "ik (bericht aan jezelf)");
+});

@@ -235,6 +235,7 @@ export class WhatsApp {
         name: user?.name ?? user?.notify ?? null,
       };
       if (this.me.jid && this.me.lid) this.store.addLidMapping(this.me.lid, this.me.jid);
+      this.store.ownJid = this.me.jid;
       this.setState("verbonden", null);
       void this.goUnavailable();
     }
