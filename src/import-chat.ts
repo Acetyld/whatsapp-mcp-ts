@@ -173,12 +173,21 @@ async function main(): Promise<void> {
   const store = new Store(openDb(dataDir));
   const groupName = (store.db.prepare("SELECT name FROM chats WHERE jid = ?").get(chat) as { name?: string } | undefined)?.name;
   const msgs = parseExport(readFileSync(path.join(dir, "_chat.txt"), "utf8"), groupName ?? undefined);
-  const planned = plan(msgs, chat, JSON.parse(readFileSync(namesFile, "utf8")) as Record<string, string>);
+  const all = plan(msgs, chat, JSON.parse(readFileSync(namesFile, "utf8")) as Record<string, string>);
+  // What the server stored itself (since linking) wins: skip the export from the first such message on.
+  const firstLive = (
+    store.db
+      .prepare("SELECT min(ts) AS ts FROM messages WHERE chat_jid = ? AND id NOT LIKE 'import-%'")
+      .get(chat) as { ts: number | null }
+  ).ts;
+  const planned = firstLive === null ? all : all.filter((x) => x.p.ts < firstLive);
   const missing = planned.filter((x) => x.media && !existsSync(path.join(dir, x.media))).length;
   const summary = {
     in_export: msgs.length,
     overgeslagen_systeem: msgs.filter((m) => m.system).length,
     te_importeren: planned.length,
+    overgeslagen_al_opgeslagen: all.length - planned.length,
+    eerste_eigen_bericht: firstLive === null ? null : new Date(firstLive * 1000).toLocaleString("nl-NL"),
     van_mij: planned.filter((x) => x.p.fromMe).length,
     fotos: planned.filter((x) => x.p.kind === "image").length,
     spraakberichten: planned.filter((x) => x.p.kind === "voice").length,
