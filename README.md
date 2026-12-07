@@ -39,7 +39,7 @@ Pairing: `koppelen`. Sending: `stuur_bericht`, `akkoord_geven`, `akkoord_intrekk
 
 ## Photos and voice messages
 
-Incoming photos, voice messages, audio files and videos (up to `WA_MEDIA_VIDEO_MAX_MB`, 32 MB, stored only: not transcribed, not returned as media) are downloaded right away (CDN links expire) into `DATA_DIR/media`, mode 0600. Downloading sends no read receipt. Voice messages and audio files are transcribed, in a queue of their own so a slow transcriber never holds up downloads, through any OpenAI-compatible `/audio/transcriptions` endpoint (for example Groq with `whisper-large-v3-turbo`) and the transcription is written to the message text, so it shows up in `berichten` and in search. `media_ophalen` returns a photo as an image, or a voice message as its transcription (plus audio with `audio: true`). Files are removed after `WA_MEDIA_RETENTION_DAYS` or when the message is deleted for everyone, the transcription stays. Failed transcriptions are retried (max 5 attempts). Without `WA_TRANSCRIBE_URL` the files are kept and transcribed once an endpoint is set.
+Incoming photos, voice messages, audio files and videos (up to `WA_MEDIA_VIDEO_MAX_MB`, 32 MB, stored only: not transcribed, not returned as media) are downloaded right away (CDN links expire) into `DATA_DIR/media`, mode 0600. When a link has expired (403, 404 or 410) the server asks your own phone to upload the file again (`updateMediaMessage`, the media retry receipt goes to your own account, as WhatsApp Web does) and waits at most 60 seconds for it. Downloading sends no read receipt. Voice messages and audio files are transcribed, in a queue of their own so a slow transcriber never holds up downloads, through any OpenAI-compatible `/audio/transcriptions` endpoint (for example Groq with `whisper-large-v3-turbo`) and the transcription is written to the message text, so it shows up in `berichten` and in search. `media_ophalen` returns a photo as an image, or a voice message as its transcription (plus audio with `audio: true`). Files are removed after `WA_MEDIA_RETENTION_DAYS` or when the message is deleted for everyone, the transcription stays. Failed transcriptions are retried (max 5 attempts). Without `WA_TRANSCRIBE_URL` the files are kept and transcribed once an endpoint is set.
 
 ## Configuration
 
@@ -56,7 +56,7 @@ Incoming photos, voice messages, audio files and videos (up to `WA_MEDIA_VIDEO_M
 | `WA_PRESENCE_UNAVAILABLE` | `true` | Set presence unavailable after connecting |
 | `WA_SILENCE_ALARM_MINUTES` | `360` | `status` warns when nothing arrived this long |
 | `WA_MEDIA_ENABLED` | `true` | Download photos and voice messages |
-| `WA_MEDIA_IMAGE_MAX_MB` / `WA_MEDIA_VOICE_MAX_MB` / `WA_MEDIA_VIDEO_MAX_MB` | `5` / `10` / `32` | Larger files are skipped. At start, messages within the media retention period that have no file yet are fetched from the stored message (and voice transcribed) |
+| `WA_MEDIA_IMAGE_MAX_MB` / `WA_MEDIA_VOICE_MAX_MB` / `WA_MEDIA_VIDEO_MAX_MB` | `5` / `10` / `32` | Larger files are skipped. At start, messages within the media retention period that have no file yet are fetched from the stored message once the connection is open (and voice transcribed) |
 | `WA_MEDIA_RETENTION_DAYS` | `7` | File retention, transcription stays |
 | `WA_TRANSCRIBE_URL` | (off) | OpenAI-compatible base URL, like `http://whisper:8000/v1` (a speaches container next to this one) or `https://api.groq.com/openai/v1` |
 | `WA_TRANSCRIBE_TOKEN` | | Bearer token for that endpoint |

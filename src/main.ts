@@ -64,11 +64,16 @@ prune();
 setInterval(prune, 6 * 3600 * 1000).unref();
 // Voice messages whose transcription did not happen yet (restart, endpoint down): try again.
 media.retryPending();
-// Files that never came in (before media was on, or while the server was down): fetch them now.
-{
+// Files that never came in (before media was on, the server was down, or the link had expired):
+// fetch them once the connection is open, so an expired link can be asked again from the phone.
+media.setReupload((m) => wa.reupload(m));
+let backfilled = false;
+wa.onOpen = () => {
+  if (backfilled) return;
+  backfilled = true;
   const n = media.backfill();
   if (n) log.info({ queued: n }, "media backfill");
-}
+};
 setInterval(() => media.retryPending(), 10 * 60 * 1000).unref();
 
 httpServer = startHttp(

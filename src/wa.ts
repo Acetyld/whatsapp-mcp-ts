@@ -68,6 +68,8 @@ export class WhatsApp {
   lastInboundAt: number | null = null;
   /** Downloads photos and voice messages (and transcribes the voice ones). Set by main.ts. */
   media: MediaStore | null = null;
+  /** Called each time the connection opens. Set by main.ts. */
+  onOpen: (() => void) | null = null;
   private closeAuth: (() => void) | null = null;
   private pairing: {
     number: string;
@@ -304,6 +306,12 @@ export class WhatsApp {
     };
   }
 
+  /** Asks our own phone to upload an expired media file again (media retry receipt to our own account). */
+  async reupload(msg: WAMessage): Promise<WAMessage> {
+    if (!this.sock || this.state !== "verbonden") throw new Error("niet verbonden met WhatsApp");
+    return this.sock.updateMediaMessage(msg);
+  }
+
   private on<K extends keyof BaileysEventMap>(sock: WASocket, event: K, fn: (arg: BaileysEventMap[K]) => unknown): void {
     sock.ev.on(event, (arg: BaileysEventMap[K]) => {
       const report = (err: unknown) =>
@@ -346,6 +354,7 @@ export class WhatsApp {
       this.store.ownJid = this.me.jid;
       this.setState("verbonden", null);
       void this.goUnavailable();
+      this.onOpen?.();
     }
     if (u.isOnline === true) {
       this.isOnline = true;

@@ -111,6 +111,12 @@ export function transcribeEndpoint(base: string): string {
 }
 
 type Download = (msg: WAMessage) => Promise<Buffer>;
+/** Asks one of our own devices (the phone) to upload an expired file again; resolves with the refreshed message. */
+type Reupload = (msg: WAMessage) => Promise<WAMessage>;
+
+/** Media server answers that mean the link expired or the file is gone from WhatsApp's servers. */
+const REUPLOAD_STATUS = [403, 404, 410];
+const REUPLOAD_TIMEOUT_MS = 60_000;
 
 export class MediaStore {
   readonly dir: string;
@@ -118,6 +124,7 @@ export class MediaStore {
   private readonly store: Store;
   private readonly log: Logger;
   private readonly download: Download;
+  private reupload: Reupload | null = null;
   private readonly fetchImpl: typeof fetch;
   private queue: Promise<void> = Promise.resolve();
   /** Transcriptions run in their own queue: a slow CPU transcriber must not hold up downloads, whose links expire. */
@@ -128,10 +135,35 @@ export class MediaStore {
     this.store = store;
     this.log = log;
     this.dir = path.join(cfg.dataDir, "media");
-    // No reuploadRequest on purpose: asking the sender's phone to upload again is extra traffic
-    // towards that person. A link that expired just means no file.
-    this.download = deps.download ?? ((msg) => downloadMediaMessage(msg, "buffer", {}));
+    // An expired link (403, 404 or 410) asks our own phone to upload the file again, as WhatsApp Web
+    // does: the media retry receipt goes to our own account, never to the sender.
+    this.download = deps.download ?? ((msg) => this.downloadWithReupload(msg));
     this.fetchImpl = deps.fetchImpl ?? fetch;
+  }
+
+  /** Set by main.ts once the socket exists: lets expired links be fetched again through the phone. */
+  setReupload(fn: Reupload | null): void {
+    this.reupload = fn;
+  }
+
+  private async downloadWithReupload(msg: WAMessage): Promise<Buffer> {
+    try {
+      return await downloadMediaMessage(msg, "buffer", {});
+    } catch (err) {
+      const status = (err as { output?: { statusCode?: number } })?.output?.statusCode;
+      if (!this.reupload || !status || !REUPLOAD_STATUS.includes(status)) throw err;
+      this.log.info({ statusCode: status }, "media link expired, asking the phone to upload it again");
+      // Baileys waits for the phone's answer without a time limit: a phone that stays silent must not
+      // hold up the download queue.
+      let timer: NodeJS.Timeout | undefined;
+      const fresh = await Promise.race([
+        this.reupload(msg),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("media re-upload timed out")), REUPLOAD_TIMEOUT_MS);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      return downloadMediaMessage(fresh, "buffer", {});
+    }
   }
 
   get transcribing(): boolean {
@@ -330,7 +362,7 @@ export class MediaStore {
   /**
    * Messages from within the retention period whose file was never stored (they came in before media
    * was switched on, or the server was down): download them now from the stored message, and
-   * transcribe voice and audio. Returns how many were queued. A link that expired just fails, logged.
+   * transcribe voice and audio. Returns how many were queued. An expired link is asked again from the phone.
    */
   backfill(): number {
     if (!this.cfg.mediaEnabled) return 0;
