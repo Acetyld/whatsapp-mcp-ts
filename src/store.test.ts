@@ -212,3 +212,10 @@ test("resolveChat falls back to the address book for someone without a chat", ()
   assert.equal(q.resolveChat("nieuwe collega"), PN);
   assert.throws(() => q.resolveChat("onbekende"), /geen chat of contact/);
 });
+
+test("a chat without messages is found by search but not listed by default", () => {
+  const { store, q } = setup();
+  store.upsertChat(PN, { name: "Stille Chat" });
+  assert.equal(q.listChats({}).chats.length, 0);
+  assert.equal(q.listChats({ zoek: "stille" }).chats[0]!.chat_jid, PN);
+});

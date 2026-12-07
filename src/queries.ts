@@ -127,7 +127,8 @@ export class Queries {
   listChats(opts: { zoek?: string; soort?: "alle" | "groepen" | "personen"; limit?: number; offset?: number; gearchiveerd?: boolean }) {
     const limit = clampLimit(opts.limit, 20);
     const offset = Math.max(0, Math.floor(opts.offset ?? 0));
-    const where: string[] = ["c.last_message_at IS NOT NULL"];
+    // Without a search: chats with activity. With a search: every known chat, also from the initial sync.
+    const where: string[] = opts.zoek?.trim() ? [] : ["c.last_message_at IS NOT NULL"];
     const params: unknown[] = [];
     if (opts.soort === "groepen") where.push("c.is_group = 1");
     if (opts.soort === "personen") where.push("c.is_group = 0");
@@ -142,7 +143,10 @@ export class Queries {
       params.push(like, like, like, like, like, like);
     }
     const rows = this.db
-      .prepare(`SELECT c.* FROM chats c WHERE ${where.join(" AND ")} ORDER BY c.last_message_at DESC LIMIT ? OFFSET ?`)
+      .prepare(
+        `SELECT c.* FROM chats c ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+         ORDER BY c.last_message_at IS NULL, c.last_message_at DESC, c.name LIMIT ? OFFSET ?`,
+      )
       .all(...params, limit + 1, offset) as ChatRow[];
     const more = rows.length > limit;
     const chats = rows.slice(0, limit).map((c) => {

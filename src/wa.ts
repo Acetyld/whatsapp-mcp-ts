@@ -124,7 +124,7 @@ export class WhatsApp {
           else this.setState("niet_verbonden", `verbinding gesloten (${ctx.statusCode ?? "onbekend"})`);
         } else {
           this.setState("opnieuw_verbinden", `verbinding verbroken (${ctx.statusCode ?? "onbekend"})`);
-          this.log.info({ attempt: ctx.attempt, delay, code: ctx.statusCode }, "reconnecting");
+          this.log.info({ attempt: ctx.attempt, delay, statusCode: ctx.statusCode }, "reconnecting");
         }
         return delay;
       },
@@ -199,7 +199,7 @@ export class WhatsApp {
   private on<K extends keyof BaileysEventMap>(sock: WASocket, event: K, fn: (arg: BaileysEventMap[K]) => unknown): void {
     sock.ev.on(event, (arg: BaileysEventMap[K]) => {
       const report = (err: unknown) =>
-        this.log.error({ event, error: (err as Error)?.name ?? "Error", code: boomCode(err) }, "event handler failed");
+        this.log.error({ event, error: (err as Error)?.name ?? "Error", statusCode: boomCode(err) }, "event handler failed");
       try {
         const r = fn(arg);
         if (r instanceof Promise) r.catch(report);
@@ -213,7 +213,7 @@ export class WhatsApp {
     try {
       await this.sock!.connect();
     } catch (err) {
-      this.log.warn({ code: boomCode(err) }, "connect failed");
+      this.log.warn({ statusCode: boomCode(err) }, "connect failed");
     }
   }
 
@@ -246,7 +246,7 @@ export class WhatsApp {
     }
     if (u.connection === "close") {
       const code = boomCode(u.lastDisconnect?.error);
-      this.log.info({ code, by: u.lastDisconnect?.initiatedBy }, "connection closed");
+      this.log.info({ statusCode: code, by: u.lastDisconnect?.initiatedBy }, "connection closed");
       if (code === DisconnectReason.loggedOut) {
         this.registered = false;
         this.setState("uitgelogd", "uitgelogd op de telefoon; koppel opnieuw met de tool koppelen");
@@ -267,17 +267,20 @@ export class WhatsApp {
     try {
       await this.sock.sendPresenceUpdate("unavailable");
     } catch (err) {
-      this.log.warn({ code: boomCode(err) }, "could not set presence unavailable");
+      this.log.warn({ statusCode: boomCode(err) }, "could not set presence unavailable");
     }
   }
 
   private onChats(chats: Partial<{ id?: string | null; name?: string | null; archived?: boolean | null; conversationTimestamp?: unknown }>[]): void {
     for (const c of chats) {
       if (!c.id) continue;
+      // conversationTimestamp is when the chat last had activity: lets chats list (and find) every chat
+      // from the initial sync, also before a message is stored there.
+      const ts = toSeconds(c.conversationTimestamp);
       this.store.upsertChat(c.id, {
         name: c.name ?? null,
         archived: c.archived ?? null,
-        lastMessageAt: null,
+        lastMessageAt: ts > 0 ? ts : null,
       });
     }
   }
@@ -420,7 +423,7 @@ export class WhatsApp {
         return meta;
       })
       .catch((err: Error) => {
-        this.log.warn({ code: boomCode(err) }, "group metadata failed");
+        this.log.warn({ statusCode: boomCode(err) }, "group metadata failed");
         return null;
       })
       .finally(() => this.groupFetches.delete(jid));
