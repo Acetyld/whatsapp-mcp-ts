@@ -58,11 +58,11 @@ Incoming photos and voice messages are downloaded right away (CDN links expire) 
 | `WA_MEDIA_ENABLED` | `true` | Download photos and voice messages |
 | `WA_MEDIA_IMAGE_MAX_MB` / `WA_MEDIA_VOICE_MAX_MB` | `5` / `10` | Larger files are skipped |
 | `WA_MEDIA_RETENTION_DAYS` | `7` | File retention, transcription stays |
-| `WA_TRANSCRIBE_URL` | (off) | OpenAI-compatible base URL, like `https://api.groq.com/openai/v1` |
+| `WA_TRANSCRIBE_URL` | (off) | OpenAI-compatible base URL, like `http://whisper:8000/v1` (a speaches container next to this one) or `https://api.groq.com/openai/v1` |
 | `WA_TRANSCRIBE_TOKEN` | | Bearer token for that endpoint |
 | `WA_TRANSCRIBE_MODEL` | `whisper-large-v3-turbo` | |
 | `WA_TRANSCRIBE_LANGUAGE` | `nl` | Empty for auto-detect |
-| `WA_TRANSCRIBE_TIMEOUT_SECONDS` / `WA_TRANSCRIBE_MAX_SECONDS` | `180` / `900` | Longer voice messages are stored, not transcribed |
+| `WA_TRANSCRIBE_TIMEOUT_SECONDS` / `WA_TRANSCRIBE_MAX_SECONDS` | `600` / `600` | Longer voice messages are stored, not transcribed. Keep the timeout above the time the endpoint needs for the longest allowed message: a CPU server keeps working after a time-out, so each retry costs the full run again |
 | `LOG_LEVEL` / `BAILEYS_LOG_LEVEL` | `info` / `error` | |
 | `TZ` | `Europe/Amsterdam` | Times in tool input and output |
 

@@ -93,7 +93,7 @@ export function loadConfig(): Config {
     transcribeModel: process.env.WA_TRANSCRIBE_MODEL?.trim() || "whisper-large-v3-turbo",
     transcribeToken: process.env.WA_TRANSCRIBE_TOKEN?.trim() ?? "",
     transcribeLanguage: (process.env.WA_TRANSCRIBE_LANGUAGE ?? "nl").trim(),
-    transcribeTimeoutSeconds: int("WA_TRANSCRIBE_TIMEOUT_SECONDS", 180, 5, 1800),
-    transcribeMaxSeconds: int("WA_TRANSCRIBE_MAX_SECONDS", 900, 10, 7200),
+    transcribeTimeoutSeconds: int("WA_TRANSCRIBE_TIMEOUT_SECONDS", 600, 5, 1800),
+    transcribeMaxSeconds: int("WA_TRANSCRIBE_MAX_SECONDS", 600, 10, 7200),
   };
 }
