@@ -94,6 +94,7 @@ test("tools are listed with read-only hints and instructions", async () => {
     "berichten",
     "bericht_context",
     "chats",
+    "geschiedenis_ophalen",
     "groep_info",
     "koppelen",
     "media_ophalen",

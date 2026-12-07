@@ -55,6 +55,8 @@ export class WhatsApp {
   readonly store: Store;
   readonly log: Logger;
   sock: WASocket | null = null;
+  /** On-demand history requests to the phone, by their request id: what came back so far. */
+  private historyRequests = new Map<string, { chat: string; stored: number; received: number; done: () => void }>();
   state: ConnState = "gestart";
   stateSince = Date.now();
   lastError: string | null = null;
@@ -197,6 +199,24 @@ export class WhatsApp {
       for (const m of h.lidPnMappings ?? []) this.store.addLidMapping(m.lid, m.pn);
       this.store.upsertContacts(h.contacts);
       this.onChats(h.chats);
+      // The answer to our own geschiedenis_ophalen request: store its messages (only that chat).
+      const req = h.peerDataRequestSessionId ? this.historyRequests.get(h.peerDataRequestSessionId) : undefined;
+      if (req) {
+        for (const msg of h.messages ?? []) {
+          req.received++;
+          try {
+            const p = parseMessage(msg);
+            if (p.type !== "message" || this.store.canonical(p.chatJid, p.chatAlt) !== req.chat) continue;
+            if (this.store.saveMessage(p, msg)) {
+              req.stored++;
+              this.media?.handle(p, msg);
+            }
+          } catch {
+            // One unreadable message must not drop the rest.
+          }
+        }
+        req.done();
+      }
     });
     this.on(sock, "groups.upsert", (groups) => {
       for (const g of groups) this.store.setGroupMeta(g.id, g.subject ?? null, g);
@@ -219,6 +239,36 @@ export class WhatsApp {
   }
 
   /** Every event handler is guarded: one bad event must not take the process (and the login) down. */
+  /**
+   * Ask the phone for up to `count` messages from before the oldest message stored for this chat
+   * (WhatsApp's on-demand history sync). The phone must be online. Resolves with what was stored,
+   * or after `waitMs` when no answer came.
+   */
+  async fetchHistory(chat: string, count: number, waitMs = 30_000): Promise<{ gevraagd: number; ontvangen: number; opgeslagen: number; antwoord: boolean }> {
+    if (!this.sock || this.state !== "verbonden") throw new Error("niet verbonden met WhatsApp");
+    const anchor = this.store.db
+      .prepare(
+        `SELECT id, from_me, ts FROM messages WHERE chat_jid = ? AND raw IS NOT NULL AND id NOT LIKE 'import-%'
+         ORDER BY ts ASC LIMIT 1`,
+      )
+      .get(chat) as { id: string; from_me: number; ts: number } | undefined;
+    if (!anchor) throw new Error("geen opgeslagen bericht in deze chat om vanaf terug te vragen");
+    let answered = false;
+    let finish!: () => void;
+    const answer = new Promise<void>((resolve) => (finish = resolve));
+    const entry = { chat, stored: 0, received: 0, done: () => ((answered = true), finish()) };
+    const id = await this.sock.fetchMessageHistory(
+      count,
+      { remoteJid: chat, fromMe: anchor.from_me === 1, id: anchor.id },
+      anchor.ts * 1000,
+    );
+    this.historyRequests.set(id, entry);
+    await Promise.race([answer, new Promise((r) => setTimeout(r, waitMs))]);
+    // A late answer is still stored; forget the request after a while.
+    setTimeout(() => this.historyRequests.delete(id), 5 * 60_000).unref();
+    return { gevraagd: count, ontvangen: entry.received, opgeslagen: entry.stored, antwoord: answered };
+  }
+
   private on<K extends keyof BaileysEventMap>(sock: WASocket, event: K, fn: (arg: BaileysEventMap[K]) => unknown): void {
     sock.ev.on(event, (arg: BaileysEventMap[K]) => {
       const report = (err: unknown) =>

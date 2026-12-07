@@ -213,6 +213,24 @@ export function buildServer(deps: Deps): McpServer {
   );
 
   server.registerTool(
+    "geschiedenis_ophalen",
+    {
+      title: "Oudere berichten ophalen",
+      description:
+        "Vraagt de telefoon om oudere berichten van één chat (van vóór het oudste bewaarde bericht) en slaat ze op. De telefoon moet online zijn. Stuurt niets naar anderen en markeert niets als gelezen. Herhaal om verder terug te gaan.",
+      inputSchema: {
+        chat: z.string().min(1).describe("chat_jid, nummer of naam"),
+        aantal: z.number().int().min(1).max(200).optional().describe("Hoeveel berichten terug (standaard 50)"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    guard("geschiedenis_ophalen", async ({ chat, aantal }: { chat: string; aantal?: number }) => {
+      const jid = queries.resolveChat(chat);
+      return ok({ chat_jid: jid, ...(await wa.fetchHistory(jid, aantal ?? 50)) });
+    }),
+  );
+
+  server.registerTool(
     "zoek_contacten",
     {
       title: "Zoek contacten",
