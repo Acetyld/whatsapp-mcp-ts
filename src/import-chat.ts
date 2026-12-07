@@ -6,8 +6,9 @@
  *
  * names.json maps every sender name in the export to "me" or a jid ("316...@s.whatsapp.net").
  * Imported messages get ids "import-<hash>", so running it twice adds nothing, and the retention
- * prune leaves them alone. Photos are copied into the media folder (and expire like other files);
- * other attachments are stored as a document with their file name only. Group events (added, left)
+ * prune leaves them alone. Photos, voice messages and videos are copied into the media folder (and
+ * expire like other files); the running server transcribes the voice messages. Other attachments
+ * are stored as a document with their file name only. Group events (added, left)
  * are skipped. Times are read in the container's time zone (Europe/Amsterdam).
  */
 import { createHash } from "node:crypto";
@@ -86,6 +87,8 @@ export function parseExport(text: string, groupName?: string): ExportMessage[] {
 }
 
 const IMAGE_EXT: Record<string, string> = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp" };
+const VOICE_EXT: Record<string, string> = { opus: "audio/ogg", ogg: "audio/ogg", m4a: "audio/mp4", mp3: "audio/mpeg", aac: "audio/aac", amr: "audio/amr" };
+const VIDEO_EXT: Record<string, string> = { mp4: "video/mp4", mov: "video/quicktime", "3gp": "video/3gpp" };
 const DOC_MIME: Record<string, string> = {
   pdf: "application/pdf",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -94,7 +97,8 @@ const DOC_MIME: Record<string, string> = {
   csv: "text/csv",
 };
 
-export type Planned = { p: ParsedMessage; deleted: boolean; edited: boolean; image: string | null };
+/** media: the attachment file to store with the message (photo, voice message or video), else null. */
+export type Planned = { p: ParsedMessage; deleted: boolean; edited: boolean; media: string | null };
 
 /** Turn export messages into stored messages. Throws on a sender name the map does not know. */
 export function plan(msgs: ExportMessage[], chatJid: string, names: Record<string, string>): Planned[] {
@@ -114,8 +118,16 @@ export function plan(msgs: ExportMessage[], chatJid: string, names: Record<strin
     seen.set(base, n + 1);
     const id = `import-${createHash("sha1").update(`${base}|${n}`).digest("hex").slice(0, 20)}`;
     const ext = e.attachment ? path.extname(e.attachment).slice(1).toLowerCase() : "";
-    const isImage = Boolean(e.attachment && IMAGE_EXT[ext]);
-    const kind: MessageKind = e.attachment ? (isImage ? "image" : "document") : e.empty ? "other" : "text";
+    const mediaKind: MessageKind | null = !e.attachment
+      ? null
+      : IMAGE_EXT[ext]
+        ? "image"
+        : VOICE_EXT[ext]
+          ? "voice"
+          : VIDEO_EXT[ext]
+            ? "video"
+            : null;
+    const kind: MessageKind = e.attachment ? (mediaKind ?? "document") : e.empty ? "other" : "text";
     out.push({
       p: {
         type: "message",
@@ -129,13 +141,15 @@ export function plan(msgs: ExportMessage[], chatJid: string, names: Record<strin
         ts: e.ts,
         kind,
         text: e.text,
-        mediaType: e.attachment ? (IMAGE_EXT[ext] ?? DOC_MIME[ext] ?? "application/octet-stream") : null,
-        fileName: e.attachment && !isImage ? e.attachment : null,
+        mediaType: e.attachment
+          ? (IMAGE_EXT[ext] ?? VOICE_EXT[ext] ?? VIDEO_EXT[ext] ?? DOC_MIME[ext] ?? "application/octet-stream")
+          : null,
+        fileName: e.attachment && !mediaKind ? e.attachment : null,
         quotedId: null,
       },
       deleted: e.deleted,
       edited: e.edited,
-      image: isImage ? e.attachment : null,
+      media: mediaKind ? e.attachment : null,
     });
   }
   if (unknown.size) throw new Error(`onbekende afzenders, zet ze in names.json: ${[...unknown].join(", ")}`);
@@ -160,14 +174,16 @@ async function main(): Promise<void> {
   const groupName = (store.db.prepare("SELECT name FROM chats WHERE jid = ?").get(chat) as { name?: string } | undefined)?.name;
   const msgs = parseExport(readFileSync(path.join(dir, "_chat.txt"), "utf8"), groupName ?? undefined);
   const planned = plan(msgs, chat, JSON.parse(readFileSync(namesFile, "utf8")) as Record<string, string>);
-  const missing = planned.filter((x) => x.image && !existsSync(path.join(dir, x.image))).length;
+  const missing = planned.filter((x) => x.media && !existsSync(path.join(dir, x.media))).length;
   const summary = {
     in_export: msgs.length,
     overgeslagen_systeem: msgs.filter((m) => m.system).length,
     te_importeren: planned.length,
     van_mij: planned.filter((x) => x.p.fromMe).length,
-    fotos: planned.filter((x) => x.image).length,
-    fotos_ontbreken: missing,
+    fotos: planned.filter((x) => x.p.kind === "image").length,
+    spraakberichten: planned.filter((x) => x.p.kind === "voice").length,
+    videos: planned.filter((x) => x.p.kind === "video").length,
+    bestanden_ontbreken: missing,
     documenten: planned.filter((x) => x.p.kind === "document").length,
     verwijderd: planned.filter((x) => x.deleted).length,
     bewerkt: planned.filter((x) => x.edited).length,
@@ -181,7 +197,7 @@ async function main(): Promise<void> {
   const mediaDir = path.join(dataDir, "media");
   mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
   let added = 0;
-  let images = 0;
+  let stored = 0;
   const now = Math.floor(Date.now() / 1000);
   store.db.transaction(() => {
     for (const x of planned) {
@@ -189,23 +205,24 @@ async function main(): Promise<void> {
       added++;
       if (x.edited) store.db.prepare("UPDATE messages SET edited_at = ? WHERE id = ?").run(x.p.ts, x.p.id);
       if (x.deleted) store.applyRevoke(x.p.id, x.p.ts);
-      if (x.image && !x.deleted) {
-        const src = path.join(dir, x.image);
+      if (x.media && !x.deleted) {
+        const src = path.join(dir, x.media);
         if (!existsSync(src)) continue;
-        const file = `${x.p.id}${x.p.fromMe ? "-me" : ""}${path.extname(x.image).toLowerCase()}`;
+        const file = `${x.p.id}${x.p.fromMe ? "-me" : ""}${path.extname(x.media).toLowerCase()}`;
         copyFileSync(src, path.join(mediaDir, file));
         chmodSync(path.join(mediaDir, file), 0o600);
         store.db
           .prepare(
-            `INSERT INTO media(message_id, from_me, file, mime, bytes, created_at, tr_state) VALUES (?, ?, ?, ?, ?, ?, NULL)
+            `INSERT INTO media(message_id, from_me, file, mime, bytes, created_at, tr_state) VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(message_id, from_me) DO NOTHING`,
           )
-          .run(x.p.id, x.p.fromMe ? 1 : 0, file, x.p.mediaType, statSync(src).size, now);
-        images++;
+          // Voice messages wait for the running server, which transcribes 'wacht' rows at start and every 10 minutes.
+          .run(x.p.id, x.p.fromMe ? 1 : 0, file, x.p.mediaType, statSync(src).size, now, x.p.kind === "voice" ? "wacht" : null);
+        stored++;
       }
     }
   })();
-  console.log(JSON.stringify({ ...summary, toegevoegd: added, fotos_opgeslagen: images }));
+  console.log(JSON.stringify({ ...summary, toegevoegd: added, bestanden_opgeslagen: stored }));
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

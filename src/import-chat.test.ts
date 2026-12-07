@@ -17,12 +17,14 @@ const EXPORT = [
   "[9/30/26, 09:51:05] Dion: \u200eJe hebt dit bericht verwijderd.",
   "[9/30/26, 09:51:06] Petrik: ok",
   "[9/30/26, 09:51:06] Petrik: ok",
+  "\u200e[9/30/26, 10:00:00] Petrik: \u200e<bijgevoegd: 00000104-AUDIO-2026-09-30-10-00-00.opus>",
+  "\u200e[9/30/26, 10:01:00] Dion: \u200e<bijgevoegd: 00000105-VIDEO-2026-09-30-10-01-00.mp4>",
 ].join("\n");
 const NAMES = { Dion: "me", Petrik: "31611111111@s.whatsapp.net", Melle: "31622222222@s.whatsapp.net" };
 
 test("parseExport reads messages, multi-line text, attachments, edits, deletes and system lines", () => {
   const m = parseExport(EXPORT, "Groep X");
-  assert.equal(m.length, 9);
+  assert.equal(m.length, 11);
   assert.equal(m[0]!.system, true);
   assert.equal(m[1]!.text, "Hey @Petrik Woudsma stuur alles hier");
   assert.equal(m[2]!.system, true);
@@ -36,10 +38,15 @@ test("parseExport reads messages, multi-line text, attachments, edits, deletes a
 
 test("plan maps senders, kinds and stable ids, and refuses unknown names", () => {
   const p = plan(parseExport(EXPORT, "Groep X"), G, NAMES);
-  assert.equal(p.length, 7);
+  assert.equal(p.length, 9);
+  assert.equal(p[7]!.p.kind, "voice");
+  assert.equal(p[7]!.p.mediaType, "audio/ogg");
+  assert.equal(p[7]!.media, "00000104-AUDIO-2026-09-30-10-00-00.opus");
+  assert.equal(p[8]!.p.kind, "video");
+  assert.equal(p[8]!.p.fileName, null);
   assert.equal(p[0]!.p.fromMe, true);
   assert.equal(p[2]!.p.kind, "image");
-  assert.equal(p[2]!.image, "00000017-PHOTO-2026-09-21-12-17-57.jpg");
+  assert.equal(p[2]!.media, "00000017-PHOTO-2026-09-21-12-17-57.jpg");
   assert.equal(p[3]!.p.kind, "document");
   assert.equal(p[3]!.p.fileName, "00000018-lijst.xlsx");
   // Two identical messages in the same second keep both, with different ids.
@@ -61,6 +68,6 @@ test("imported messages are stored once, readable, and kept by the retention pru
   assert.equal(planned.every((x) => !store.saveMessage(x.p, null)), true);
   store.prune(1);
   const out = new Queries(store).messages(G, { limit: 50 }).berichten;
-  assert.equal(out.length, 7);
+  assert.equal(out.length, 9);
   assert.equal(out[0]!.van, "ik");
 });
