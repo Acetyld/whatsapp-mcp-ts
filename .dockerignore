@@ -1,0 +1,7 @@
+node_modules
+data
+auth_info
+*.log
+*-logs.txt
+.git
+.cursor
