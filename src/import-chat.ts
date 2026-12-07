@@ -240,8 +240,8 @@ async function main(): Promise<void> {
     documenten: planned.filter((x) => x.p.kind === "document").length,
     verwijderd: planned.filter((x) => x.deleted).length,
     bewerkt: planned.filter((x) => x.edited).length,
-    eerste: new Date(planned[0]!.p.ts * 1000).toLocaleString("nl-NL"),
-    laatste: new Date(planned.at(-1)!.p.ts * 1000).toLocaleString("nl-NL"),
+    eerste: planned.length ? new Date(planned[0]!.p.ts * 1000).toLocaleString("nl-NL") : null,
+    laatste: planned.length ? new Date(planned.at(-1)!.p.ts * 1000).toLocaleString("nl-NL") : null,
   };
   if (dry) {
     console.log(JSON.stringify({ dry: true, ...summary }));
