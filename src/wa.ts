@@ -275,7 +275,12 @@ export class WhatsApp {
          ORDER BY ts ASC LIMIT 1`,
       )
       .get(chat) as { id: string; from_me: number; ts: number } | undefined;
-    if (!anchor) throw new Error("geen opgeslagen bericht in deze chat om vanaf terug te vragen");
+    // The phone only answers an on-demand request that names a message it has (tried 2026-12-07: a
+    // request without a message id gets no answer at all).
+    if (!anchor)
+      throw new Error(
+        "nog geen bericht van deze chat bewaard, en de telefoon geeft alleen geschiedenis terug vanaf een bekend bericht. Zodra er een nieuw bericht in de chat komt, kan het wel; of importeer een chat-export",
+      );
     let answered = false;
     let finish!: () => void;
     const answer = new Promise<void>((resolve) => (finish = resolve));
