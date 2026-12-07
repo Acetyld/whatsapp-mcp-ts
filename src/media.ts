@@ -1,9 +1,9 @@
-import { downloadMediaMessage, normalizeMessageContent, type WAMessage } from "baileys";
+import { downloadMediaMessage, normalizeMessageContent, proto, type WAMessage } from "baileys";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import type { Logger } from "./log.ts";
-import { toSeconds, type ParsedMessage } from "./parse.ts";
+import { parseMessage, toSeconds, type ParsedMessage } from "./parse.ts";
 import type { MessageRow, Store } from "./store.ts";
 
 /**
@@ -14,7 +14,13 @@ import type { MessageRow, Store } from "./store.ts";
  * only come from Baileys' readMessages, which this server never calls.
  */
 
-export type MediaKind = "image" | "voice";
+export type MediaKind = "image" | "voice" | "video";
+
+const FALLBACK: Record<MediaKind, { ext: string; mime: string }> = {
+  image: { ext: "jpg", mime: "image/jpeg" },
+  voice: { ext: "ogg", mime: "audio/ogg" },
+  video: { ext: "mp4", mime: "video/mp4" },
+};
 
 export type MediaRow = {
   message_id: string;
@@ -41,6 +47,9 @@ const EXT: Record<string, string> = {
   "audio/mp4": "m4a",
   "audio/aac": "aac",
   "audio/amr": "amr",
+  "video/mp4": "mp4",
+  "video/3gpp": "3gp",
+  "video/quicktime": "mov",
 };
 
 function baseMime(mime: string | null | undefined): string {
@@ -48,12 +57,12 @@ function baseMime(mime: string | null | undefined): string {
 }
 
 export function extFor(mime: string | null | undefined, kind: MediaKind): string {
-  return EXT[baseMime(mime)] ?? (kind === "image" ? "jpg" : "ogg");
+  return EXT[baseMime(mime)] ?? FALLBACK[kind].ext;
 }
 
 /** The mime type to hand to a client: WhatsApp says "audio/ogg; codecs=opus", clients want "audio/ogg". */
 export function cleanMime(mime: string | null | undefined, kind: MediaKind): string {
-  return baseMime(mime) || (kind === "image" ? "image/jpeg" : "audio/ogg");
+  return baseMime(mime) || FALLBACK[kind].mime;
 }
 
 function safeName(id: string): string {
@@ -66,10 +75,24 @@ function now(): number {
 
 export type MediaPlan = { kind: MediaKind; mime: string | null; declaredBytes: number; seconds: number };
 
-/** Is this message a photo, a voice message or an audio file we want to keep? Audio files are handled as voice. */
+/** The kind of stored file a message kind maps to: audio files are handled as voice, gifs as video. */
+export function mediaKindOf(kind: string): MediaKind | null {
+  if (kind === "image") return "image";
+  if (kind === "voice" || kind === "audio") return "voice";
+  if (kind === "video" || kind === "gif") return "video";
+  return null;
+}
+
+/** Is this a photo, voice message, audio file or video we want to keep? */
 export function mediaPlan(p: ParsedMessage, msg: WAMessage): MediaPlan | null {
-  if (p.kind !== "image" && p.kind !== "voice" && p.kind !== "audio") return null;
+  const kind = mediaKindOf(p.kind);
+  if (!kind) return null;
   const content = normalizeMessageContent(msg.message);
+  if (kind === "video") {
+    const v = content?.videoMessage ?? content?.ptvMessage;
+    if (!v) return null;
+    return { kind: "video", mime: v.mimetype ?? null, declaredBytes: toSeconds(v.fileLength), seconds: v.seconds ?? 0 };
+  }
   if (p.kind === "image") {
     const m = content?.imageMessage;
     if (!m) return null;
@@ -145,7 +168,9 @@ export class MediaStore {
   }
 
   private limitFor(kind: MediaKind): number {
-    return kind === "image" ? this.cfg.mediaImageMaxBytes : this.cfg.mediaVoiceMaxBytes;
+    if (kind === "image") return this.cfg.mediaImageMaxBytes;
+    if (kind === "video") return this.cfg.mediaVideoMaxBytes;
+    return this.cfg.mediaVoiceMaxBytes;
   }
 
   private async fetchOne(p: ParsedMessage, msg: WAMessage, plan: MediaPlan): Promise<void> {
@@ -255,6 +280,33 @@ export class MediaStore {
     this.log.info({ length: text.length }, "transcription stored");
   }
 
+  /**
+   * Messages from within the retention period whose file was never stored (they came in before media
+   * was switched on, or the server was down): download them now from the stored message, and
+   * transcribe voice and audio. Returns how many were queued. A link that expired just fails, logged.
+   */
+  backfill(): number {
+    if (!this.cfg.mediaEnabled) return 0;
+    const cutoff = now() - this.cfg.mediaRetentionDays * 86400;
+    const rows = this.db
+      .prepare(
+        `SELECT raw FROM messages m
+         WHERE kind IN ('image', 'voice', 'audio', 'video', 'gif') AND deleted_at IS NULL AND raw IS NOT NULL AND ts >= ?
+           AND NOT EXISTS (SELECT 1 FROM media x WHERE x.message_id = m.id AND x.from_me = m.from_me)
+         ORDER BY ts`,
+      )
+      .all(cutoff) as { raw: Buffer }[];
+    let queued = 0;
+    for (const r of rows) {
+      const msg = proto.WebMessageInfo.decode(r.raw) as WAMessage;
+      const p = parseMessage(msg);
+      if (p.type !== "message") continue;
+      this.handle(p, msg);
+      queued++;
+    }
+    return queued;
+  }
+
   /** Voice messages whose transcription is still open: after a restart, a failure, or a newly set endpoint. */
   retryPending(): void {
     if (!this.transcribing) return;
@@ -313,13 +365,14 @@ export class MediaStore {
     const message = this.store.getMessageRow(messageId);
     if (!message) throw new Error(`bericht ${messageId} niet gevonden`);
     if (message.deleted_at) throw new Error("dit bericht is voor iedereen verwijderd");
-    if (message.kind !== "image" && message.kind !== "voice" && message.kind !== "audio") {
-      throw new Error(`dit bericht is geen foto, spraakbericht of audiobestand (soort: ${message.kind})`);
+    const kind = mediaKindOf(message.kind);
+    if (!kind) {
+      throw new Error(`dit bericht is geen foto, spraakbericht, audiobestand of video (soort: ${message.kind})`);
     }
     const row = this.getRow(message.id, message.from_me);
     if (!row) {
       throw new Error(
-        message.kind !== "image" && message.text
+        kind === "voice" && message.text
           ? "het audiobestand is niet meer bewaard (ouder dan de bewaartermijn); de transcriptie staat in de tekst van het bericht"
           : "geen bestand bewaard: het kwam binnen voordat foto's en spraakberichten werden opgeslagen, was te groot, kon niet worden gedownload of is ouder dan de bewaartermijn",
       );
@@ -330,7 +383,7 @@ export class MediaStore {
     } catch {
       throw new Error("het bestand ontbreekt op de schijf");
     }
-    return { message, row, kind: message.kind === "image" ? "image" : "voice", bytes };
+    return { message, row, kind, bytes };
   }
 
   stats() {

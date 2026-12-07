@@ -64,6 +64,11 @@ prune();
 setInterval(prune, 6 * 3600 * 1000).unref();
 // Voice messages whose transcription did not happen yet (restart, endpoint down): try again.
 media.retryPending();
+// Files that never came in (before media was on, or while the server was down): fetch them now.
+{
+  const n = media.backfill();
+  if (n) log.info({ queued: n }, "media backfill");
+}
 setInterval(() => media.retryPending(), 10 * 60 * 1000).unref();
 
 httpServer = startHttp(

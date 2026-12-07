@@ -23,6 +23,8 @@ export type Config = {
   mediaEnabled: boolean;
   mediaImageMaxBytes: number;
   mediaVoiceMaxBytes: number;
+  /** Videos are stored (not transcribed, not shown): larger ones are skipped. */
+  mediaVideoMaxBytes: number;
   /** Downloaded files are deleted after this many days; the transcription stays with the message. */
   mediaRetentionDays: number;
   /** OpenAI-compatible speech-to-text endpoint (base URL such as http://whisper:8000/v1). Empty = no transcription. */
@@ -88,6 +90,7 @@ export function loadConfig(): Config {
     mediaEnabled: bool("WA_MEDIA_ENABLED", true),
     mediaImageMaxBytes: int("WA_MEDIA_IMAGE_MAX_MB", 5, 1, 50) * 1024 * 1024,
     mediaVoiceMaxBytes: int("WA_MEDIA_VOICE_MAX_MB", 10, 1, 50) * 1024 * 1024,
+    mediaVideoMaxBytes: int("WA_MEDIA_VIDEO_MAX_MB", 32, 1, 100) * 1024 * 1024,
     mediaRetentionDays: int("WA_MEDIA_RETENTION_DAYS", 7, 1, 365),
     transcribeUrl,
     transcribeModel: process.env.WA_TRANSCRIBE_MODEL?.trim() || "whisper-large-v3-turbo",

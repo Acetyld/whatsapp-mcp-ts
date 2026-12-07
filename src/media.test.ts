@@ -248,7 +248,7 @@ test("read() refuses what is not a photo or voice message", async () => {
   const { msg, PN } = await import("./test-helpers.ts");
   const m = msg({ id: "TXT1", chat: PN, message: { conversation: "hoi" } });
   store.saveMessage(parseMessage(m) as ParsedMessage, m);
-  assert.throws(() => media.read("TXT1"), /geen foto, spraakbericht of audiobestand/);
+  assert.throws(() => media.read("TXT1"), /geen foto, spraakbericht, audiobestand of video/);
   assert.throws(() => media.read("NOPE"), /niet gevonden/);
 });
 
@@ -327,4 +327,48 @@ test("a slow transcription does not hold up the next download", async () => {
   release();
   await media.idle();
   assert.equal(media.getRow("V9", 0)!.tr_state, "klaar");
+});
+
+const VIDEO_MSG = (id: string, over: Record<string, unknown> = {}) =>
+  ({
+    key: { id, remoteJid: "31612345678@s.whatsapp.net", fromMe: false },
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    message: { videoMessage: { mimetype: "video/mp4", seconds: 9, fileLength: 2000, ...over } },
+  }) as unknown as WAMessage;
+
+test("a video is stored but not transcribed, and media_ophalen gives no media for it", async () => {
+  const { media, arrive, calls } = setup({ transcribeUrl: "http://stt.test/v1" });
+  await arrive(VIDEO_MSG("VID1"));
+  assert.equal(calls.length, 0);
+  const read = media.read("VID1");
+  assert.equal(read.kind, "video");
+  assert.equal(read.row.tr_state, null);
+  assert.equal(read.row.file.endsWith(".mp4"), true);
+});
+
+test("a video over the limit is skipped", async () => {
+  const { media, arrive } = setup({ mediaVideoMaxBytes: 1000 });
+  await arrive(VIDEO_MSG("VID2", { fileLength: 5000 }));
+  assert.throws(() => media.read("VID2"), /geen bestand bewaard/);
+});
+
+test("backfill fetches stored messages that have no file yet, and transcribes voice", async () => {
+  const { media, store, calls, cfg } = setup({ transcribeUrl: "http://stt.test/v1" });
+  for (const m of [VOICE_MSG("OLD1"), IMAGE_MSG("OLD2"), VIDEO_MSG("OLD3")]) {
+    m.messageTimestamp = Math.floor(Date.now() / 1000) - 3600;
+    store.saveMessage(parseMessage(m) as ParsedMessage, m);
+  }
+  assert.equal(media.backfill(), 3);
+  await media.idle();
+  assert.equal(media.getRow("OLD1", 0)!.tr_state, "klaar");
+  assert.ok(media.getRow("OLD2", 0));
+  assert.ok(media.getRow("OLD3", 0));
+  assert.equal(calls.length, 1);
+  // Nothing left to do the second time.
+  assert.equal(media.backfill(), 0);
+  // Messages older than the retention period are left alone.
+  const old = VOICE_MSG("OLD4");
+  old.messageTimestamp = Math.floor(Date.now() / 1000) - (cfg.mediaRetentionDays + 1) * 86400;
+  store.saveMessage(parseMessage(old) as ParsedMessage, old);
+  assert.equal(media.backfill(), 0);
 });

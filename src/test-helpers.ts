@@ -55,6 +55,7 @@ export function testConfig(over: Partial<Config> = {}): Config {
     mediaEnabled: true,
     mediaImageMaxBytes: 5 * 1024 * 1024,
     mediaVoiceMaxBytes: 10 * 1024 * 1024,
+    mediaVideoMaxBytes: 32 * 1024 * 1024,
     mediaRetentionDays: 7,
     transcribeUrl: "",
     transcribeModel: "whisper-large-v3-turbo",
