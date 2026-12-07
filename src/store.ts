@@ -420,7 +420,8 @@ export class Store {
   prune(retentionDays: number): { messages: number; reactions: number; proposals: number } {
     const cutoff = now() - retentionDays * 86400;
     return this.db.transaction(() => {
-      const messages = this.db.prepare("DELETE FROM messages WHERE ts < ?").run(cutoff).changes;
+      // Imported history (src/import-chat.ts) is kept: it cannot be fetched again.
+      const messages = this.db.prepare("DELETE FROM messages WHERE ts < ? AND id NOT LIKE 'import-%'").run(cutoff).changes;
       const reactions = this.db
         .prepare("DELETE FROM reactions WHERE ts < ? OR target_id NOT IN (SELECT id FROM messages)")
         .run(cutoff).changes;

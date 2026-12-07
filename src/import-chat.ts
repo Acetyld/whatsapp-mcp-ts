@@ -1,0 +1,216 @@
+/**
+ * Import a WhatsApp chat export (iPhone "Exporteer chat", unzipped) into one stored chat, for the
+ * history from before this device was linked. Runs next to the server, in the same container:
+ *
+ *   node src/import-chat.ts --dir /data/import-x --chat 1203...@g.us --names /data/import-x/names.json [--dry]
+ *
+ * names.json maps every sender name in the export to "me" or a jid ("316...@s.whatsapp.net").
+ * Imported messages get ids "import-<hash>", so running it twice adds nothing, and the retention
+ * prune leaves them alone. Photos are copied into the media folder (and expire like other files);
+ * other attachments are stored as a document with their file name only. Group events (added, left)
+ * are skipped. Times are read in the container's time zone (Europe/Amsterdam).
+ */
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import type { MessageKind, ParsedMessage } from "./parse.ts";
+
+export type ExportMessage = {
+  /** No text and no attachment: something the export cannot show (a contact card, a sticker). */
+  empty?: boolean;
+  ts: number;
+  sender: string;
+  text: string | null;
+  attachment: string | null;
+  deleted: boolean;
+  edited: boolean;
+  /** A group event or the encryption notice: not a message. */
+  system: boolean;
+};
+
+const HEADER = /^\u200e?\[(\d{1,2})\/(\d{1,2})\/(\d{2,4}), (\d{1,2}):(\d{2}):(\d{2})\] ([^:]+):(?: ([\s\S]*))?$/;
+const ATTACHMENT = /\u200e?<bijgevoegd: ([^>]+)>/;
+const EDITED = /\s*\u200e?<Dit bericht is bewerkt\.?>\s*$/;
+const DELETED = /^\u200e?(Je hebt dit bericht verwijderd|Je hebt dit bericht als beheerder verwijderd|Dit bericht is verwijderd|Dit bericht is door een beheerder verwijderd)\.?$/;
+
+/** Drop the invisible marks WhatsApp puts around mentions and system text. */
+function clean(text: string): string {
+  return text.replace(/[\u200e\u2060\u2068\u2069]/g, "").replace(/\u00a0/g, " ").trim();
+}
+
+/** The export's dates are M/D/YY in local time. */
+function toEpoch(m: RegExpMatchArray): number {
+  const year = Number(m[3]) < 100 ? 2000 + Number(m[3]) : Number(m[3]);
+  const d = new Date(year, Number(m[1]) - 1, Number(m[2]), Number(m[4]), Number(m[5]), Number(m[6]));
+  return Math.floor(d.getTime() / 1000);
+}
+
+export function parseExport(text: string, groupName?: string): ExportMessage[] {
+  const out: ExportMessage[] = [];
+  let cur: { m: RegExpMatchArray; body: string } | null = null;
+  const flush = () => {
+    if (!cur) return;
+    // "~ Name" is how the export shows someone who is not in the phone's contacts.
+    const sender = clean(cur.m[7]!).replace(/^~\s*/, "");
+    let body = cur.body;
+    const deleted = DELETED.test(body.trim());
+    const edited = EDITED.test(body);
+    body = body.replace(EDITED, "");
+    const att = body.match(ATTACHMENT);
+    if (att) body = body.replace(ATTACHMENT, "");
+    const system = !att && !deleted && (body.startsWith("\u200e") || (groupName !== undefined && sender === groupName));
+    const t = clean(body);
+    out.push({
+      ts: toEpoch(cur.m),
+      sender,
+      text: deleted ? null : t || null,
+      attachment: att ? att[1]!.trim() : null,
+      deleted,
+      edited,
+      system,
+      empty: !deleted && !att && !t,
+    });
+    cur = null;
+  };
+  for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
+    const m = line.match(HEADER);
+    if (m) {
+      flush();
+      cur = { m, body: m[8] ?? "" };
+    } else if (cur) {
+      cur.body += `\n${line}`;
+    }
+  }
+  flush();
+  return out;
+}
+
+const IMAGE_EXT: Record<string, string> = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp" };
+const DOC_MIME: Record<string, string> = {
+  pdf: "application/pdf",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  xls: "application/vnd.ms-excel",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  csv: "text/csv",
+};
+
+export type Planned = { p: ParsedMessage; deleted: boolean; edited: boolean; image: string | null };
+
+/** Turn export messages into stored messages. Throws on a sender name the map does not know. */
+export function plan(msgs: ExportMessage[], chatJid: string, names: Record<string, string>): Planned[] {
+  const seen = new Map<string, number>();
+  const unknown = new Set<string>();
+  const out: Planned[] = [];
+  for (const e of msgs) {
+    if (e.system) continue;
+    const who = names[e.sender];
+    if (!who) {
+      unknown.add(e.sender);
+      continue;
+    }
+    const fromMe = who === "me";
+    const base = `${chatJid}|${e.ts}|${e.sender}|${e.text ?? ""}|${e.attachment ?? ""}`;
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    const id = `import-${createHash("sha1").update(`${base}|${n}`).digest("hex").slice(0, 20)}`;
+    const ext = e.attachment ? path.extname(e.attachment).slice(1).toLowerCase() : "";
+    const isImage = Boolean(e.attachment && IMAGE_EXT[ext]);
+    const kind: MessageKind = e.attachment ? (isImage ? "image" : "document") : e.empty ? "other" : "text";
+    out.push({
+      p: {
+        type: "message",
+        id,
+        fromMe,
+        chatJid,
+        chatAlt: null,
+        senderJid: fromMe ? null : who,
+        senderAlt: null,
+        pushName: null,
+        ts: e.ts,
+        kind,
+        text: e.text,
+        mediaType: e.attachment ? (IMAGE_EXT[ext] ?? DOC_MIME[ext] ?? "application/octet-stream") : null,
+        fileName: e.attachment && !isImage ? e.attachment : null,
+        quotedId: null,
+      },
+      deleted: e.deleted,
+      edited: e.edited,
+      image: isImage ? e.attachment : null,
+    });
+  }
+  if (unknown.size) throw new Error(`onbekende afzenders, zet ze in names.json: ${[...unknown].join(", ")}`);
+  return out;
+}
+
+function arg(name: string): string | undefined {
+  const i = process.argv.indexOf(`--${name}`);
+  return i >= 0 ? process.argv[i + 1] : undefined;
+}
+
+async function main(): Promise<void> {
+  const dir = arg("dir");
+  const chat = arg("chat");
+  const namesFile = arg("names");
+  const dry = process.argv.includes("--dry");
+  if (!dir || !chat || !namesFile) throw new Error("gebruik: --dir <map> --chat <jid> --names <names.json> [--dry]");
+  const { openDb } = await import("./db.ts");
+  const { Store } = await import("./store.ts");
+  const dataDir = process.env.DATA_DIR ?? "/data";
+  const store = new Store(openDb(dataDir));
+  const groupName = (store.db.prepare("SELECT name FROM chats WHERE jid = ?").get(chat) as { name?: string } | undefined)?.name;
+  const msgs = parseExport(readFileSync(path.join(dir, "_chat.txt"), "utf8"), groupName ?? undefined);
+  const planned = plan(msgs, chat, JSON.parse(readFileSync(namesFile, "utf8")) as Record<string, string>);
+  const missing = planned.filter((x) => x.image && !existsSync(path.join(dir, x.image))).length;
+  const summary = {
+    in_export: msgs.length,
+    overgeslagen_systeem: msgs.filter((m) => m.system).length,
+    te_importeren: planned.length,
+    van_mij: planned.filter((x) => x.p.fromMe).length,
+    fotos: planned.filter((x) => x.image).length,
+    fotos_ontbreken: missing,
+    documenten: planned.filter((x) => x.p.kind === "document").length,
+    verwijderd: planned.filter((x) => x.deleted).length,
+    bewerkt: planned.filter((x) => x.edited).length,
+    eerste: new Date(planned[0]!.p.ts * 1000).toLocaleString("nl-NL"),
+    laatste: new Date(planned.at(-1)!.p.ts * 1000).toLocaleString("nl-NL"),
+  };
+  if (dry) {
+    console.log(JSON.stringify({ dry: true, ...summary }));
+    return;
+  }
+  const mediaDir = path.join(dataDir, "media");
+  mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+  let added = 0;
+  let images = 0;
+  const now = Math.floor(Date.now() / 1000);
+  store.db.transaction(() => {
+    for (const x of planned) {
+      if (!store.saveMessage(x.p, null)) continue;
+      added++;
+      if (x.edited) store.db.prepare("UPDATE messages SET edited_at = ? WHERE id = ?").run(x.p.ts, x.p.id);
+      if (x.deleted) store.applyRevoke(x.p.id, x.p.ts);
+      if (x.image && !x.deleted) {
+        const src = path.join(dir, x.image);
+        if (!existsSync(src)) continue;
+        const file = `${x.p.id}${x.p.fromMe ? "-me" : ""}${path.extname(x.image).toLowerCase()}`;
+        copyFileSync(src, path.join(mediaDir, file));
+        chmodSync(path.join(mediaDir, file), 0o600);
+        store.db
+          .prepare(
+            `INSERT INTO media(message_id, from_me, file, mime, bytes, created_at, tr_state) VALUES (?, ?, ?, ?, ?, ?, NULL)
+             ON CONFLICT(message_id, from_me) DO NOTHING`,
+          )
+          .run(x.p.id, x.p.fromMe ? 1 : 0, file, x.p.mediaType, statSync(src).size, now);
+        images++;
+      }
+    }
+  })();
+  console.log(JSON.stringify({ ...summary, toegevoegd: added, fotos_opgeslagen: images }));
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((err: Error) => {
+    console.error(err.message);
+    process.exit(1);
+  });
+}
