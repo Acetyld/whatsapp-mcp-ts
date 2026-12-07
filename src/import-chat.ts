@@ -1,6 +1,8 @@
 /**
- * Import a WhatsApp chat export (iPhone "Exporteer chat", unzipped) into one stored chat, for the
- * history from before this device was linked. Runs next to the server, in the same container:
+ * Import a WhatsApp chat export (iPhone "Exporteer chat", or WhatsApp Web "Chat exporteren", unzipped)
+ * into one stored chat, for the history from before this device was linked. A WhatsApp Web export
+ * is text only: photos, videos and documents show as "<afbeelding weggelaten>" and are stored as
+ * that kind of message without a file. Runs next to the server, in the same container:
  *
  *   node src/import-chat.ts --dir /data/import-x --chat 1203...@g.us --names /data/import-x/names.json [--dry]
  *
@@ -23,16 +25,22 @@ export type ExportMessage = {
   sender: string;
   text: string | null;
   attachment: string | null;
+  /** WhatsApp Web export: the kind of media that was left out (afbeelding, video, document, ...). */
+  omitted?: string | null;
   deleted: boolean;
   edited: boolean;
   /** A group event or the encryption notice: not a message. */
   system: boolean;
 };
 
-const HEADER = /^\u200e?\[(\d{1,2})\/(\d{1,2})\/(\d{2,4}), (\d{1,2}):(\d{2}):(\d{2})\] ([^:]+):(?: ([\s\S]*))?$/;
+const HEADER =
+  /^\u200e?\[(\d{1,2})\/(\d{1,2})\/(\d{2,4}), (\d{1,2}):(\d{2}):(\d{2})(?:[\s\u202f]?([AP]M))?\] ([^:]+):(?: ([\s\S]*))?$/;
+/** WhatsApp Web writes group events as "[time] - text", without a sender. */
+const SYSTEM_LINE = /^\u200e?\[\d{1,2}\/\d{1,2}\/\d{2,4}, \d{1,2}:\d{2}:\d{2}(?:[\s\u202f]?[AP]M)?\] - /;
+const OMITTED = /\u200e?<(afbeelding|video|document|audio|sticker|GIF|album chatbericht)(?: weggelaten)?>\s*/;
 const ATTACHMENT = /\u200e?<bijgevoegd: ([^>]+)>/;
 const EDITED = /\s*\u200e?<Dit bericht is bewerkt\.?>\s*$/;
-const DELETED = /^\u200e?(Je hebt dit bericht verwijderd|Je hebt dit bericht als beheerder verwijderd|Dit bericht is verwijderd|Dit bericht is door een beheerder verwijderd)\.?$/;
+const DELETED = /^\u200e?(Je hebt dit bericht verwijderd|Je hebt dit bericht als beheerder verwijderd|Dit bericht is verwijderd|Dit bericht is door een beheerder verwijderd|Dit chatbericht is verwijderd)\.?$/;
 
 /** Drop the invisible marks WhatsApp puts around mentions and system text. */
 function clean(text: string): string {
@@ -42,7 +50,10 @@ function clean(text: string): string {
 /** The export's dates are M/D/YY in local time. */
 function toEpoch(m: RegExpMatchArray): number {
   const year = Number(m[3]) < 100 ? 2000 + Number(m[3]) : Number(m[3]);
-  const d = new Date(year, Number(m[1]) - 1, Number(m[2]), Number(m[4]), Number(m[5]), Number(m[6]));
+  let hour = Number(m[4]);
+  if (m[7] === "PM" && hour < 12) hour += 12;
+  if (m[7] === "AM" && hour === 12) hour = 0;
+  const d = new Date(year, Number(m[1]) - 1, Number(m[2]), hour, Number(m[5]), Number(m[6]));
   return Math.floor(d.getTime() / 1000);
 }
 
@@ -52,32 +63,39 @@ export function parseExport(text: string, groupName?: string): ExportMessage[] {
   const flush = () => {
     if (!cur) return;
     // "~ Name" is how the export shows someone who is not in the phone's contacts.
-    const sender = clean(cur.m[7]!).replace(/^~\s*/, "");
+    const sender = clean(cur.m[8]!).replace(/^~\s*/, "");
     let body = cur.body;
     const deleted = DELETED.test(body.trim());
     const edited = EDITED.test(body);
     body = body.replace(EDITED, "");
     const att = body.match(ATTACHMENT);
     if (att) body = body.replace(ATTACHMENT, "");
-    const system = !att && !deleted && (body.startsWith("\u200e") || (groupName !== undefined && sender === groupName));
+    const om = att ? null : body.match(OMITTED);
+    if (om) body = body.replace(OMITTED, "");
+    const system = !att && !om && !deleted && (body.startsWith("\u200e") || (groupName !== undefined && sender === groupName));
     const t = clean(body);
     out.push({
       ts: toEpoch(cur.m),
       sender,
       text: deleted ? null : t || null,
       attachment: att ? att[1]!.trim() : null,
+      omitted: om ? om[1]! : null,
       deleted,
       edited,
       system,
-      empty: !deleted && !att && !t,
+      empty: !deleted && !att && !om && !t,
     });
     cur = null;
   };
   for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
+    if (SYSTEM_LINE.test(line)) {
+      flush();
+      continue;
+    }
     const m = line.match(HEADER);
     if (m) {
       flush();
-      cur = { m, body: m[8] ?? "" };
+      cur = { m, body: m[9] ?? "" };
     } else if (cur) {
       cur.body += `\n${line}`;
     }
@@ -127,7 +145,18 @@ export function plan(msgs: ExportMessage[], chatJid: string, names: Record<strin
           : VIDEO_EXT[ext]
             ? "video"
             : null;
-    const kind: MessageKind = e.attachment ? (mediaKind ?? "document") : e.empty ? "other" : "text";
+    const omittedKind: MessageKind | null = !e.omitted
+      ? null
+      : e.omitted === "afbeelding" || e.omitted === "album chatbericht"
+        ? "image"
+        : e.omitted === "video" || e.omitted === "GIF"
+          ? "video"
+          : e.omitted === "audio"
+            ? "audio"
+            : e.omitted === "sticker"
+              ? "sticker"
+              : "document";
+    const kind: MessageKind = e.attachment ? (mediaKind ?? "document") : omittedKind ?? (e.empty ? "other" : "text");
     out.push({
       p: {
         type: "message",
@@ -173,7 +202,7 @@ async function main(): Promise<void> {
   const dataDir = process.env.DATA_DIR ?? "/data";
   const store = new Store(openDb(dataDir));
   const groupName = (store.db.prepare("SELECT name FROM chats WHERE jid = ?").get(chat) as { name?: string } | undefined)?.name;
-  const msgs = parseExport(readFileSync(path.join(dir, "_chat.txt"), "utf8"), groupName ?? undefined);
+  const msgs = parseExport(readFileSync(path.join(dir, existsSync(path.join(dir, "_chat.txt")) ? "_chat.txt" : "chat.txt"), "utf8"), groupName ?? undefined);
   const all = plan(msgs, chat, JSON.parse(readFileSync(namesFile, "utf8")) as Record<string, string>);
   // What the server stored itself (since linking) wins: skip the export from the first such message on.
   const firstLive = (

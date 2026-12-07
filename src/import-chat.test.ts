@@ -71,3 +71,47 @@ test("imported messages are stored once, readable, and kept by the retention pru
   assert.equal(out.length, 9);
   assert.equal(out[0]!.van, "ik");
 });
+
+const WEB_EXPORT = [
+  "Berichten en gesprekken worden end-to-end versleuteld. Niemand buiten deze chat kan ze lezen.",
+  "[9/9/26, 3:00:45 PM] - Jij heeft de groep gemaakt",
+  "[9/9/26, 3:00:57 PM] Jij: Goedemiddag,",
+  "",
+  "tweede alinea",
+  "[9/10/26, 12:05:00 AM] Wietse: <afbeelding weggelaten> Ik zie dat t al goed staat",
+  "[9/10/26, 12:30:00 PM] - [Systeemmelding]",
+  "[9/10/26, 12:31:00 PM] Lara: Dit chatbericht is verwijderd",
+  "[9/10/26, 12:32:00 PM] Onbekend Iemand: <document weggelaten>",
+  "[9/10/26, 12:33:00 PM] Lara: <video weggelaten>",
+].join("\n");
+
+test("parseExport reads a WhatsApp Web export: AM/PM times, system lines, omitted media", () => {
+  const m = parseExport(WEB_EXPORT);
+  assert.equal(m.length, 5);
+  assert.equal(m[0]!.sender, "Jij");
+  assert.equal(m[0]!.text, "Goedemiddag,\n\ntweede alinea");
+  assert.equal(new Date(m[0]!.ts * 1000).getHours(), 15);
+  assert.equal(new Date(m[1]!.ts * 1000).getHours(), 0);
+  assert.equal(new Date(m[2]!.ts * 1000).getHours(), 12);
+  assert.deepEqual([m[1]!.omitted, m[1]!.text], ["afbeelding", "Ik zie dat t al goed staat"]);
+  assert.equal(m[2]!.deleted, true);
+  assert.equal(m[3]!.omitted, "document");
+  assert.equal(m[3]!.empty, false);
+});
+
+test("plan stores omitted media as its kind without a file", () => {
+  const L = "31644444444@s.whatsapp.net";
+  const p = plan(parseExport(WEB_EXPORT), G, { Jij: "me", Wietse: "31633333333@s.whatsapp.net", Lara: L, "Onbekend Iemand": L });
+  assert.deepEqual(
+    p.map((x) => [x.p.kind, x.media, x.p.senderJid]),
+    [
+      ["text", null, null],
+      ["image", null, "31633333333@s.whatsapp.net"],
+      ["text", null, L],
+      ["document", null, L],
+      ["video", null, L],
+    ],
+  );
+  assert.equal(p[0]!.p.fromMe, true);
+  assert.throws(() => plan(parseExport(WEB_EXPORT), G, { Jij: "me" }), /onbekende afzenders/);
+});
