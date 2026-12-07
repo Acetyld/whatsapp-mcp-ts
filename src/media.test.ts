@@ -248,7 +248,7 @@ test("read() refuses what is not a photo or voice message", async () => {
   const { msg, PN } = await import("./test-helpers.ts");
   const m = msg({ id: "TXT1", chat: PN, message: { conversation: "hoi" } });
   store.saveMessage(parseMessage(m) as ParsedMessage, m);
-  assert.throws(() => media.read("TXT1"), /geen foto of spraakbericht/);
+  assert.throws(() => media.read("TXT1"), /geen foto, spraakbericht of audiobestand/);
   assert.throws(() => media.read("NOPE"), /niet gevonden/);
 });
 
@@ -282,4 +282,49 @@ test("every voice message shows a transcription state, also without a stored fil
   assert.equal(out.find((m) => m.id === "S1")!.transcriptie, "mislukt");
   assert.equal(out.find((m) => m.id === "S2")!.transcriptie, "geen_bestand");
   assert.equal(out.find((m) => m.id === "S1")!.getranscribeerd, undefined);
+});
+
+test("an audio file (not push-to-talk) is stored and transcribed like a voice message", async () => {
+  const { media, arrive, calls, q } = setup({ transcribeUrl: "http://stt.test/v1" });
+  await arrive(VOICE_MSG("A1", { ptt: false, mimetype: "audio/mpeg" }));
+  assert.equal(calls.length, 1);
+  const out = q.messages("31612345678@s.whatsapp.net", {}).berichten[0]!;
+  assert.equal(out.soort, "audio");
+  assert.equal(out.tekst, "hoi, ik ben er zo");
+  const read = media.read("A1");
+  assert.equal(read.kind, "voice");
+  assert.equal(read.row.file.endsWith(".mp3"), true);
+});
+
+test("a slow transcription does not hold up the next download", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const { media, store } = setup(
+    { transcribeUrl: "http://stt.test/v1" },
+    {
+      stt: () => {
+        throw new Error("unused");
+      },
+    },
+  );
+  // Replace the transcriber with one that waits until released.
+  (media as unknown as { fetchImpl: typeof fetch }).fetchImpl = (async () => {
+    await gate;
+    return Response.json({ text: "klaar" });
+  }) as unknown as typeof fetch;
+  const voice = VOICE_MSG("V9");
+  const pv = parseMessage(voice) as ParsedMessage;
+  store.saveMessage(pv, voice);
+  media.handle(pv, voice);
+  const image = IMAGE_MSG("I9");
+  const pi = parseMessage(image) as ParsedMessage;
+  store.saveMessage(pi, image);
+  media.handle(pi, image);
+  // Downloads finish while the transcription still waits.
+  await (media as unknown as { queue: Promise<void> }).queue;
+  assert.ok(media.getRow("I9", 0));
+  assert.equal(media.getRow("V9", 0)!.tr_state, "wacht");
+  release();
+  await media.idle();
+  assert.equal(media.getRow("V9", 0)!.tr_state, "klaar");
 });

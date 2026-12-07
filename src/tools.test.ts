@@ -249,7 +249,7 @@ test("media_ophalen: clear errors, and status reports media", async () => {
   store.saveMessage(parseMessage(text) as ParsedMessage, text);
   const notMedia = await call("media_ophalen", { bericht_id: "TX1" });
   assert.equal(notMedia.isError, true);
-  assert.match(notMedia.text, /geen foto of spraakbericht/);
+  assert.match(notMedia.text, /geen foto, spraakbericht of audiobestand/);
 
   const unknown = await call("media_ophalen", { bericht_id: "NOPE" });
   assert.equal(unknown.isError, true);

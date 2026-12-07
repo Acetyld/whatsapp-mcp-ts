@@ -66,9 +66,9 @@ function now(): number {
 
 export type MediaPlan = { kind: MediaKind; mime: string | null; declaredBytes: number; seconds: number };
 
-/** Is this message a photo or a voice message we want to keep? */
+/** Is this message a photo, a voice message or an audio file we want to keep? Audio files are handled as voice. */
 export function mediaPlan(p: ParsedMessage, msg: WAMessage): MediaPlan | null {
-  if (p.kind !== "image" && p.kind !== "voice") return null;
+  if (p.kind !== "image" && p.kind !== "voice" && p.kind !== "audio") return null;
   const content = normalizeMessageContent(msg.message);
   if (p.kind === "image") {
     const m = content?.imageMessage;
@@ -94,6 +94,8 @@ export class MediaStore {
   private readonly download: Download;
   private readonly fetchImpl: typeof fetch;
   private queue: Promise<void> = Promise.resolve();
+  /** Transcriptions run in their own queue: a slow CPU transcriber must not hold up downloads, whose links expire. */
+  private trQueue: Promise<void> = Promise.resolve();
 
   constructor(cfg: Config, store: Store, log: Logger, deps: { download?: Download; fetchImpl?: typeof fetch } = {}) {
     this.cfg = cfg;
@@ -120,9 +122,18 @@ export class MediaStore {
     });
   }
 
-  /** Resolves when everything queued so far is done. */
-  idle(): Promise<void> {
-    return this.queue;
+  private enqueueTranscription(row: MediaRow): void {
+    this.trQueue = this.trQueue
+      .then(() => this.transcribeOne(row))
+      .catch((err: Error) => {
+        this.log.error({ error: err?.name ?? "Error" }, "transcription job failed");
+      });
+  }
+
+  /** Resolves when everything queued so far is done, transcriptions included. */
+  async idle(): Promise<void> {
+    await this.queue;
+    await this.trQueue;
   }
 
   /** Called for every newly stored message. Never throws and never blocks the message loop. */
@@ -173,7 +184,7 @@ export class MediaStore {
     this.log.info({ kind: plan.kind, bytes: buf.length }, "media stored");
     if (state === "wacht") {
       const row = this.getRow(p.id, p.fromMe ? 1 : 0);
-      if (row) await this.transcribeOne(row);
+      if (row) this.enqueueTranscription(row);
     }
   }
 
@@ -255,7 +266,7 @@ export class MediaStore {
       .all(MAX_TRANSCRIBE_ATTEMPTS) as MediaRow[];
     for (const row of rows) {
       if (!existsSync(path.join(this.dir, path.basename(row.file)))) continue;
-      this.enqueue(() => this.transcribeOne(row));
+      this.enqueueTranscription(row);
     }
   }
 
@@ -302,13 +313,13 @@ export class MediaStore {
     const message = this.store.getMessageRow(messageId);
     if (!message) throw new Error(`bericht ${messageId} niet gevonden`);
     if (message.deleted_at) throw new Error("dit bericht is voor iedereen verwijderd");
-    if (message.kind !== "image" && message.kind !== "voice") {
-      throw new Error(`dit bericht is geen foto of spraakbericht (soort: ${message.kind})`);
+    if (message.kind !== "image" && message.kind !== "voice" && message.kind !== "audio") {
+      throw new Error(`dit bericht is geen foto, spraakbericht of audiobestand (soort: ${message.kind})`);
     }
     const row = this.getRow(message.id, message.from_me);
     if (!row) {
       throw new Error(
-        message.kind === "voice" && message.text
+        message.kind !== "image" && message.text
           ? "het audiobestand is niet meer bewaard (ouder dan de bewaartermijn); de transcriptie staat in de tekst van het bericht"
           : "geen bestand bewaard: het kwam binnen voordat foto's en spraakberichten werden opgeslagen, was te groot, kon niet worden gedownload of is ouder dan de bewaartermijn",
       );
@@ -319,7 +330,7 @@ export class MediaStore {
     } catch {
       throw new Error("het bestand ontbreekt op de schijf");
     }
-    return { message, row, kind: message.kind, bytes };
+    return { message, row, kind: message.kind === "image" ? "image" : "voice", bytes };
   }
 
   stats() {

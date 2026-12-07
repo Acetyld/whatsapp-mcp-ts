@@ -39,7 +39,7 @@ Pairing: `koppelen`. Sending: `stuur_bericht`, `akkoord_geven`, `akkoord_intrekk
 
 ## Photos and voice messages
 
-Incoming photos and voice messages are downloaded right away (CDN links expire) into `DATA_DIR/media`, mode 0600. Downloading sends no read receipt. Voice messages are transcribed through any OpenAI-compatible `/audio/transcriptions` endpoint (for example Groq with `whisper-large-v3-turbo`) and the transcription is written to the message text, so it shows up in `berichten` and in search. `media_ophalen` returns a photo as an image, or a voice message as its transcription (plus audio with `audio: true`). Files are removed after `WA_MEDIA_RETENTION_DAYS` or when the message is deleted for everyone, the transcription stays. Failed transcriptions are retried (max 5 attempts). Without `WA_TRANSCRIBE_URL` the files are kept and transcribed once an endpoint is set.
+Incoming photos, voice messages and audio files are downloaded right away (CDN links expire) into `DATA_DIR/media`, mode 0600. Downloading sends no read receipt. Voice messages and audio files are transcribed, in a queue of their own so a slow transcriber never holds up downloads, through any OpenAI-compatible `/audio/transcriptions` endpoint (for example Groq with `whisper-large-v3-turbo`) and the transcription is written to the message text, so it shows up in `berichten` and in search. `media_ophalen` returns a photo as an image, or a voice message as its transcription (plus audio with `audio: true`). Files are removed after `WA_MEDIA_RETENTION_DAYS` or when the message is deleted for everyone, the transcription stays. Failed transcriptions are retried (max 5 attempts). Without `WA_TRANSCRIBE_URL` the files are kept and transcribed once an endpoint is set.
 
 ## Configuration
 
