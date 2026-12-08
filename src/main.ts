@@ -8,6 +8,7 @@ import { MediaStore } from "./media.ts";
 import { Queries } from "./queries.ts";
 import { Store } from "./store.ts";
 import { buildServer } from "./tools.ts";
+import { Uploads } from "./uploads.ts";
 import { WhatsApp } from "./wa.ts";
 
 const cfg = loadConfig();
@@ -24,6 +25,9 @@ const approvals = new Approvals(store, { ttlMinutes: cfg.approvalTtlMinutes, max
 approvals.expireAllOnStart();
 const queries = new Queries(store);
 const media = new MediaStore(cfg, store, log);
+const uploads = new Uploads({ url: cfg.uploadsUrl, token: cfg.uploadsToken, dataDir: cfg.dataDir });
+// Files of proposals that lapsed on the restart above.
+uploads.sweep(approvals.filesInUse());
 const wa = new WhatsApp(cfg, store, log);
 wa.media = media;
 
@@ -79,7 +83,7 @@ setInterval(() => media.retryPending(), 10 * 60 * 1000).unref();
 httpServer = startHttp(
   cfg,
   log,
-  () => buildServer({ cfg, wa, queries, approvals, media, log }),
+  () => buildServer({ cfg, wa, queries, approvals, media, uploads, log }),
   () => ({
     state: wa.state,
     silentMinutes: wa.lastInboundAt ? Math.floor((Date.now() / 1000 - wa.lastInboundAt) / 60) : null,

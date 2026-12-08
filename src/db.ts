@@ -129,6 +129,16 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX media_created_idx ON media(created_at);
   `,
+  // 3: a file that goes along with a proposal (from the gateway's upload service), kept in DATA_DIR/outgoing.
+  `
+  ALTER TABLE proposals ADD COLUMN upload_id TEXT;
+  ALTER TABLE proposals ADD COLUMN media_file TEXT;
+  ALTER TABLE proposals ADD COLUMN media_name TEXT;
+  ALTER TABLE proposals ADD COLUMN media_mime TEXT;
+  ALTER TABLE proposals ADD COLUMN media_soort TEXT;
+  ALTER TABLE proposals ADD COLUMN media_bytes INTEGER;
+  ALTER TABLE proposals ADD COLUMN media_sha256 TEXT;
+  `,
 ];
 
 export function openDb(dataDir: string): DB {

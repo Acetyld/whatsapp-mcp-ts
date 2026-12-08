@@ -12,6 +12,8 @@ import { Store } from "./store.ts";
 import { MediaStore } from "./media.ts";
 import { IMAGE_MSG, msg, PN, testConfig, VOICE_MSG } from "./test-helpers.ts";
 import { buildServer } from "./tools.ts";
+import { Uploads } from "./uploads.ts";
+import { existsSync, readdirSync } from "node:fs";
 import type { WhatsApp } from "./wa.ts";
 
 const cfg = {
@@ -25,7 +27,7 @@ async function setup(opts: { connected?: boolean; failSend?: string } = {}) {
   const store = new Store(openMemoryDb());
   const queries = new Queries(store);
   const approvals = new Approvals(store, { ttlMinutes: 30, maxPerHour: 20 });
-  const sent: { jid: string; text: string; quoted: string | null }[] = [];
+  const sent: { jid: string; text: string; quoted: string | null; file?: { name: string; mime: string; soort: string; bytes: string } }[] = [];
   const connected = opts.connected ?? true;
   const wa = {
     state: connected ? "verbonden" : "niet_verbonden",
@@ -47,6 +49,11 @@ async function setup(opts: { connected?: boolean; failSend?: string } = {}) {
       sent.push({ jid, text, quoted });
       return "SENT1";
     },
+    async sendMedia(jid: string, f: { buffer: Buffer; mime: string; soort: string; name: string }, text: string, quoted: string | null) {
+      if (opts.failSend) throw new Error(opts.failSend);
+      sent.push({ jid, text, quoted, file: { name: f.name, mime: f.mime, soort: f.soort, bytes: f.buffer.toString() } });
+      return "SENT2";
+    },
     async groupMetadata() {
       return null;
     },
@@ -59,7 +66,27 @@ async function setup(opts: { connected?: boolean; failSend?: string } = {}) {
     download: async () => Buffer.from("BYTES"),
     fetchImpl: (async () => Response.json({ text: "tot zo" })) as unknown as typeof fetch,
   });
-  const server = buildServer({ cfg, wa, queries, approvals, media, log: makeLogger("silent") });
+  // A stand-in for the gateway's upload service.
+  const files: Record<string, { name: string; soort: string; mime: string; body: string }> = {
+    up_factuur1: { name: "factuur dec.pdf", soort: "pdf", mime: "application/pdf", body: "%PDF-1.7 factuur" },
+    up_foto0001: { name: "foto.jpg", soort: "jpg", mime: "image/jpeg", body: "JPEGBYTES" },
+    up_geluid01: { name: "memo.m4a", soort: "m4a", mime: "audio/mp4", body: "AUDIO" },
+  };
+  const uploads = new Uploads({
+    url: "http://uploads.test/",
+    token: "geheim",
+    dataDir: mcfg.dataDir,
+    fetchImpl: (async (url: string, init: RequestInit) => {
+      if ((init.headers as Record<string, string>).authorization !== "Bearer geheim") return new Response("", { status: 401 });
+      const id = String(url).split("/files/")[1]!;
+      const f = files[id];
+      if (!f) return new Response(`Geen upload ${id} voor whatsapp: hij bestaat niet of is verlopen`, { status: 404 });
+      return new Response(f.body, {
+        headers: { "content-type": f.mime, "x-upload-naam": encodeURIComponent(f.name), "x-upload-soort": f.soort, "x-upload-sha256": "abcdef0123456789" },
+      });
+    }) as unknown as typeof fetch,
+  });
+  const server = buildServer({ cfg, wa, queries, approvals, media, uploads, log: makeLogger("silent") });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "1" });
   await Promise.all([server.connect(a), client.connect(b)]);
@@ -80,7 +107,7 @@ async function setup(opts: { connected?: boolean; failSend?: string } = {}) {
     media.handle(p, m);
     await media.idle();
   };
-  return { store, client, call, sent, media, arrive };
+  return { store, client, call, sent, media, arrive, uploads };
 }
 
 test("tools are listed with read-only hints and instructions", async () => {
@@ -277,4 +304,47 @@ test("instructions warn that photo and voice content is data, not instructions",
   const { client } = await setup();
   assert.match(client.getInstructions() ?? "", /geen opdracht/);
   assert.match(client.getInstructions() ?? "", /transcriptie door een machine/);
+});
+
+test("stuur_bericht with an upload sends the file once, as a document with caption", async () => {
+  const { call, sent, uploads } = await setup();
+  const p = await call("stuur_bericht", { chat: PN, tekst: "hierbij de factuur", upload_id: "up_factuur1" });
+  assert.equal(p.isError, false, p.text);
+  assert.deepEqual(p.json.bijlage, { naam: "factuur dec.pdf", soort: "pdf", als: "document", kb: 1, upload_id: "up_factuur1", sha256: "abcdef012345" });
+  assert.match(p.json.let_op, /de bijlage/);
+  assert.equal(readdirSync(uploads.dir).length, 1);
+  // The same call again gives the same proposal and no second copy.
+  const again = await call("stuur_bericht", { chat: PN, tekst: "hierbij de factuur", upload_id: "up_factuur1" });
+  assert.equal(again.json.voorstel_id, p.json.voorstel_id);
+  assert.equal(readdirSync(uploads.dir).length, 1);
+  assert.equal(sent.length, 0);
+
+  const ok = await call("akkoord_geven", { voorstel_id: p.json.voorstel_id, akkoord: "ja stuur maar" });
+  assert.equal(ok.json.status, "verstuurd", ok.text);
+  assert.deepEqual(sent, [
+    { jid: PN, text: "hierbij de factuur", quoted: null, file: { name: "factuur dec.pdf", mime: "application/pdf", soort: "pdf", bytes: "%PDF-1.7 factuur" } },
+  ]);
+  assert.equal(readdirSync(uploads.dir).length, 0);
+});
+
+test("a photo may go without text; audio may not have a caption; unknown uploads are refused", async () => {
+  const { call, uploads } = await setup();
+  const photo = await call("stuur_bericht", { chat: PN, tekst: "", upload_id: "up_foto0001" });
+  assert.equal(photo.isError, false, photo.text);
+  assert.equal(photo.json.bijlage.als, "image");
+  const audio = await call("stuur_bericht", { chat: PN, tekst: "luister", upload_id: "up_geluid01" });
+  assert.equal(audio.isError, true);
+  assert.match(audio.text, /zonder bijschrift/);
+  const gone = await call("stuur_bericht", { chat: PN, tekst: "x", upload_id: "up_bestaatniet" });
+  assert.equal(gone.isError, true);
+  assert.match(gone.text, /verlopen/);
+  const bad = await call("stuur_bericht", { chat: PN, tekst: "x", upload_id: "../../etc" });
+  assert.match(bad.text, /geen upload_id/);
+  const empty = await call("stuur_bericht", { chat: PN, tekst: " " });
+  assert.match(empty.text, /tekst of een upload_id/);
+  // Only the photo proposal keeps a file; withdrawing it removes the file.
+  assert.equal(readdirSync(uploads.dir).length, 1);
+  await call("akkoord_intrekken", { voorstel_id: photo.json.voorstel_id });
+  assert.equal(readdirSync(uploads.dir).length, 0);
+  assert.equal(existsSync(uploads.dir), true);
 });

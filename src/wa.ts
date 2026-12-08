@@ -11,6 +11,7 @@ import makeWASocket, {
   normalizeMessageContent,
   useSqliteAuthState,
   WAMessageStubType,
+  type AnyMessageContent,
   type BaileysEventMap,
   type GroupMetadata,
   type WAMessage,
@@ -24,6 +25,7 @@ import type { Logger } from "./log.ts";
 import type { MediaStore } from "./media.ts";
 import { describeContent, parseMessage, toSeconds } from "./parse.ts";
 import type { Store } from "./store.ts";
+import { sendAs } from "./uploads.ts";
 
 export type ConnState =
   | "gestart"
@@ -589,6 +591,33 @@ export class WhatsApp {
     const quoted = quotedId ? this.store.getWAMessage(quotedId) : null;
     if (quotedId && !quoted) throw new Error(`bericht ${quotedId} om te citeren niet gevonden`);
     const sent = await sock.sendMessage(jid, { text }, quoted ? { quoted } : {});
+    if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
+    this.onMessages([sent], "sent");
+    void this.goUnavailable();
+    return sent.key.id;
+  }
+
+  /** Sends a file as photo, video, audio or document, with the text as caption (not for audio). */
+  async sendMedia(
+    jid: string,
+    file: { buffer: Buffer; mime: string; soort: string; name: string },
+    caption: string,
+    quotedId: string | null,
+  ): Promise<string> {
+    const sock = this.ensureConnected();
+    const quoted = quotedId ? this.store.getWAMessage(quotedId) : null;
+    if (quotedId && !quoted) throw new Error(`bericht ${quotedId} om te citeren niet gevonden`);
+    const cap = caption.trim() ? { caption } : {};
+    const as = sendAs(file.soort);
+    const content: AnyMessageContent =
+      as === "image"
+        ? { image: file.buffer, mimetype: file.mime, ...cap }
+        : as === "video"
+          ? { video: file.buffer, mimetype: file.mime, ...cap }
+          : as === "audio"
+            ? { audio: file.buffer, mimetype: file.mime }
+            : { document: file.buffer, mimetype: file.mime, fileName: file.name, ...cap };
+    const sent = await sock.sendMessage(jid, content, quoted ? { quoted } : {});
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
     this.onMessages([sent], "sent");
     void this.goUnavailable();

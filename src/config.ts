@@ -36,6 +36,9 @@ export type Config = {
   transcribeTimeoutSeconds: number;
   /** Longer voice messages are stored but not transcribed. */
   transcribeMaxSeconds: number;
+  /** The gateway's upload service (http://uploads:8090) and our token there; empty = no files to send. */
+  uploadsUrl: string;
+  uploadsToken: string;
 };
 
 function int(name: string, fallback: number, min: number, max: number): number {
@@ -98,5 +101,7 @@ export function loadConfig(): Config {
     transcribeLanguage: (process.env.WA_TRANSCRIBE_LANGUAGE ?? "nl").trim(),
     transcribeTimeoutSeconds: int("WA_TRANSCRIBE_TIMEOUT_SECONDS", 600, 5, 1800),
     transcribeMaxSeconds: int("WA_TRANSCRIBE_MAX_SECONDS", 600, 10, 7200),
+    uploadsUrl: (process.env.WA_UPLOADS_URL ?? "").trim().replace(/\/+$/, ""),
+    uploadsToken: (process.env.WA_UPLOADS_TOKEN ?? "").trim(),
   };
 }

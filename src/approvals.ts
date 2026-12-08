@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Store } from "./store.ts";
+import type { Outgoing } from "./uploads.ts";
 
 export type ProposalStatus = "wacht" | "bezig" | "verstuurd" | "mislukt" | "onbekend" | "ingetrokken" | "vervallen";
 
@@ -15,6 +16,13 @@ export type Proposal = {
   decided_at: number | null;
   sent_id: string | null;
   error: string | null;
+  upload_id: string | null;
+  media_file: string | null;
+  media_name: string | null;
+  media_mime: string | null;
+  media_soort: string | null;
+  media_bytes: number | null;
+  media_sha256: string | null;
 };
 
 export const MAX_TEXT = 4096;
@@ -68,28 +76,48 @@ export class Approvals {
   }
 
   /**
-   * A new proposal, or the waiting one with exactly the same chat, text and quote (so a repeated
-   * call does not queue the same message twice).
+   * A new proposal, or the waiting one with exactly the same chat, text, quote and upload (so a repeated
+   * call does not queue the same message twice). With a file the text is its caption and may be empty.
    */
-  propose(chatJid: string, text: string, quotedId: string | null): { proposal: Proposal; existing: boolean } {
+  propose(
+    chatJid: string,
+    text: string,
+    quotedId: string | null,
+    media: Outgoing | null = null,
+  ): { proposal: Proposal; existing: boolean } {
     this.expire();
     const clean = text.replace(/\r\n/g, "\n");
-    if (!clean.trim()) throw new Error("lege tekst");
+    if (!clean.trim() && !media) throw new Error("lege tekst");
     if (clean.length > MAX_TEXT) throw new Error(`tekst is langer dan ${MAX_TEXT} tekens`);
     const same = this.db
       .prepare(
-        "SELECT * FROM proposals WHERE status = 'wacht' AND chat_jid = ? AND text = ? AND coalesce(quoted_id, '') = ?",
+        "SELECT * FROM proposals WHERE status = 'wacht' AND chat_jid = ? AND text = ? AND coalesce(quoted_id, '') = ? AND coalesce(upload_id, '') = ?",
       )
-      .get(chatJid, clean, quotedId ?? "") as Proposal | undefined;
+      .get(chatJid, clean, quotedId ?? "", media?.upload_id ?? "") as Proposal | undefined;
     if (same) return { proposal: same, existing: true };
     const id = `wa-${randomBytes(4).toString("hex")}`;
     const t = now();
     this.db
       .prepare(
-        "INSERT INTO proposals(id, chat_jid, text, quoted_id, created_at, expires_at, status) VALUES (?, ?, ?, ?, ?, ?, 'wacht')",
+        `INSERT INTO proposals(id, chat_jid, text, quoted_id, created_at, expires_at, status,
+           upload_id, media_file, media_name, media_mime, media_soort, media_bytes, media_sha256)
+         VALUES (?, ?, ?, ?, ?, ?, 'wacht', ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, chatJid, clean, quotedId, t, t + this.ttlSeconds);
+      .run(
+        id, chatJid, clean, quotedId, t, t + this.ttlSeconds,
+        media?.upload_id ?? null, media?.file ?? null, media?.name ?? null, media?.mime ?? null,
+        media?.soort ?? null, media?.bytes ?? null, media?.sha256 ?? null,
+      );
     return { proposal: this.get(id)!, existing: false };
+  }
+
+  /** The kept files that a waiting or busy proposal still needs. */
+  filesInUse(): Set<string> {
+    this.expire();
+    const rows = this.db
+      .prepare("SELECT media_file FROM proposals WHERE media_file IS NOT NULL AND status IN ('wacht', 'bezig')")
+      .all() as { media_file: string }[];
+    return new Set(rows.map((r) => r.media_file));
   }
 
   sentLastHour(): number {

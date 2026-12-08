@@ -63,6 +63,8 @@ export function testConfig(over: Partial<Config> = {}): Config {
     transcribeLanguage: "nl",
     transcribeTimeoutSeconds: 30,
     transcribeMaxSeconds: 900,
+    uploadsUrl: "",
+    uploadsToken: "",
     ...over,
   };
 }
