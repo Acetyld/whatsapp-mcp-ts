@@ -139,6 +139,20 @@ const MIGRATIONS: string[] = [
   ALTER TABLE proposals ADD COLUMN media_bytes INTEGER;
   ALTER TABLE proposals ADD COLUMN media_sha256 TEXT;
   `,
+  // 4: credits: the user approved a message plus the next few to the same chat (versturen with en_daarna).
+  `
+  CREATE TABLE credits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_jid TEXT NOT NULL,
+    name TEXT NOT NULL,
+    granted INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER
+  );
+  CREATE INDEX credits_chat_idx ON credits(chat_jid, expires_at);
+  `,
 ];
 
 export function openDb(dataDir: string): DB {

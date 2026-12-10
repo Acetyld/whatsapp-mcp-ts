@@ -129,7 +129,10 @@ test("tools are listed with read-only hints and instructions", async () => {
     "spraak_transcriberen",
     "status",
     "stuur_bericht",
+    "tegoed_intrekken",
+    "tegoed_status",
     "versturen",
+    "versturen_met_tegoed",
     "zoek_berichten",
     "zoek_contacten",
   ].sort());
@@ -409,4 +412,54 @@ test("versturen after a failed send reports it and does not retry", async () => 
   assert.equal(r.json.status, "onbekend");
   assert.match(r.json.let_op, /Niet zeker/);
   assert.equal(sent.length, 0);
+});
+
+test("en_daarna gives a credit for the same chat only, used up one by one", async () => {
+  const { call, sent, client, store } = await setup();
+  store.upsertContacts([{ id: PN, name: "Jan" }]);
+  const { tools } = await client.listTools();
+  assert.equal(tools.find((x) => x.name === "versturen_met_tegoed")!._meta, undefined);
+  const none = await call("versturen_met_tegoed", { aan: PN, naam: "jan", tekst: "zonder tegoed" });
+  assert.equal(none.isError, true);
+  assert.match(none.text, /geen tegoed/);
+  const first = await call("versturen", { aan: PN, naam: "jan", tekst: "een", en_daarna: 2 });
+  assert.equal(first.isError, false);
+  assert.equal(first.json.tegoed.over, 2);
+  const two = await call("versturen_met_tegoed", { aan: PN, naam: "jan", tekst: "twee" });
+  assert.equal(two.isError, false);
+  assert.equal(two.json.tegoed_over, 1);
+  const wrongName = await call("versturen_met_tegoed", { aan: PN, naam: "Piet", tekst: "x" });
+  assert.equal(wrongName.isError, true);
+  const other = await call("versturen_met_tegoed", { aan: "31699999999", naam: "31699999999", tekst: "x" });
+  assert.equal(other.isError, true);
+  const three = await call("versturen_met_tegoed", { aan: PN, naam: "jan", tekst: "drie" });
+  assert.equal(three.json.tegoed_over, 0);
+  const four = await call("versturen_met_tegoed", { aan: PN, naam: "jan", tekst: "vier" });
+  assert.equal(four.isError, true);
+  assert.deepEqual(sent.map((m) => m.text), ["een", "twee", "drie"]);
+});
+
+test("tegoed_status and tegoed_intrekken; no credit without en_daarna or after a failed send", async () => {
+  const { call, sent, store } = await setup();
+  store.upsertContacts([{ id: PN, name: "Jan" }]);
+  await call("versturen", { aan: PN, naam: "jan", tekst: "gewoon" });
+  assert.deepEqual((await call("tegoed_status")).json.tegoed, []);
+  await call("versturen", { aan: PN, naam: "jan", tekst: "met", en_daarna: 5 });
+  const st = (await call("tegoed_status")).json.tegoed;
+  assert.equal(st.length, 1);
+  assert.equal(st[0].over, 5);
+  assert.equal((await call("tegoed_intrekken", { aan: PN })).json.ingetrokken, 1);
+  assert.equal((await call("versturen_met_tegoed", { aan: PN, naam: "jan", tekst: "x" })).isError, true);
+  assert.equal(sent.length, 2);
+  const failing = await setup({ failSend: "kapot" });
+  failing.store.upsertContacts([{ id: PN, name: "Jan" }]);
+  await failing.call("versturen", { aan: PN, naam: "jan", tekst: "mislukt", en_daarna: 3 });
+  assert.deepEqual((await failing.call("tegoed_status")).json.tegoed, []);
+});
+
+test("en_daarna is capped at 10", async () => {
+  const { call, store } = await setup();
+  store.upsertContacts([{ id: PN, name: "Jan" }]);
+  const r = await call("versturen", { aan: PN, naam: "jan", tekst: "x", en_daarna: 11 });
+  assert.equal(r.isError, true);
 });
