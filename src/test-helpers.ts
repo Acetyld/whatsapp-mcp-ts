@@ -48,6 +48,7 @@ export function testConfig(over: Partial<Config> = {}): Config {
     retentionDays: 90,
     sendMaxPerHour: 20,
     approvalTtlMinutes: 30,
+    directSend: "alle",
     logLevel: "silent",
     baileysLogLevel: "silent",
     presenceUnavailable: true,

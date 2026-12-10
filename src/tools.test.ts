@@ -21,9 +21,10 @@ const cfg = {
   retentionDays: 90,
   silenceAlarmMinutes: 0,
   ownNumber: "31600000000",
+  directSend: "alle",
 } as Config;
 
-async function setup(opts: { connected?: boolean; failSend?: string } = {}) {
+async function setup(opts: { connected?: boolean; failSend?: string; directSend?: Config["directSend"] } = {}) {
   const store = new Store(openMemoryDb());
   const queries = new Queries(store);
   const approvals = new Approvals(store, { ttlMinutes: 30, maxPerHour: 20 });
@@ -86,7 +87,7 @@ async function setup(opts: { connected?: boolean; failSend?: string } = {}) {
       });
     }) as unknown as typeof fetch,
   });
-  const server = buildServer({ cfg, wa, queries, approvals, media, uploads, log: makeLogger("silent") });
+  const server = buildServer({ cfg: { ...cfg, directSend: opts.directSend ?? cfg.directSend }, wa, queries, approvals, media, uploads, log: makeLogger("silent") });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "1" });
   await Promise.all([server.connect(a), client.connect(b)]);
@@ -128,6 +129,7 @@ test("tools are listed with read-only hints and instructions", async () => {
     "spraak_transcriberen",
     "status",
     "stuur_bericht",
+    "versturen",
     "zoek_berichten",
     "zoek_contacten",
   ].sort());
@@ -347,4 +349,64 @@ test("a photo may go without text; audio may not have a caption; unknown uploads
   await call("akkoord_intrekken", { voorstel_id: photo.json.voorstel_id });
   assert.equal(readdirSync(uploads.dir).length, 0);
   assert.equal(existsSync(uploads.dir), true);
+});
+
+test("versturen carries requiresUserInteraction and sends in one step", async () => {
+  const { client, store, call, sent } = await setup();
+  const { tools } = await client.listTools();
+  const t = tools.find((x) => x.name === "versturen")!;
+  assert.equal((t._meta as Record<string, unknown>)["anthropic/requiresUserInteraction"], true);
+  assert.equal(t.annotations?.readOnlyHint, false);
+  store.upsertContacts([{ id: PN, name: "Jan" }]);
+  const r = await call("versturen", { aan: PN, naam: "jan", tekst: "tot zo" });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(r.json.status, "verstuurd");
+  assert.deepEqual(sent, [{ jid: PN, text: "tot zo", quoted: null }]);
+});
+
+test("versturen refuses a name as recipient and a wrong name", async () => {
+  const { store, call, sent } = await setup();
+  store.upsertContacts([{ id: PN, name: "Jan" }]);
+  const byName = await call("versturen", { aan: "Jan", naam: "Jan", tekst: "x" });
+  assert.equal(byName.isError, true);
+  assert.match(byName.text, /geen naam/);
+  const wrong = await call("versturen", { aan: PN, naam: "Piet", tekst: "x" });
+  assert.equal(wrong.isError, true);
+  assert.match(wrong.text, /naam klopt niet/);
+  assert.equal(sent.length, 0);
+});
+
+test("versturen in test mode only reaches the own number", async () => {
+  const { store, call, sent } = await setup({ directSend: "eigen" });
+  store.upsertContacts([{ id: PN, name: "Jan" }]);
+  const other = await call("versturen", { aan: PN, naam: "Jan", tekst: "x" });
+  assert.equal(other.isError, true);
+  assert.match(other.text, /eigen nummer/);
+  const own = await call("versturen", { aan: "31600000000", naam: "31600000000", tekst: "test" });
+  assert.equal(own.isError, false, own.text);
+  assert.equal(sent.length, 1);
+  const off = await setup({ directSend: "uit" });
+  const r = await off.call("versturen", { aan: "31600000000", naam: "31600000000", tekst: "test" });
+  assert.equal(r.isError, true);
+  assert.equal(off.sent.length, 0);
+});
+
+test("versturen checks the attachment name", async () => {
+  const { store, call, sent } = await setup();
+  store.upsertContacts([{ id: PN, name: "Jan" }]);
+  const noName = await call("versturen", { aan: PN, naam: "Jan", tekst: "", upload_id: "up_foto0001" });
+  assert.equal(noName.isError, true);
+  const wrong = await call("versturen", { aan: PN, naam: "Jan", tekst: "", upload_id: "up_foto0001", bijlage_naam: "ander.jpg" });
+  assert.equal(wrong.isError, true);
+  assert.match(wrong.text, /bijlage klopt niet/);
+  assert.equal(sent.length, 0);
+});
+
+test("versturen after a failed send reports it and does not retry", async () => {
+  const { store, call, sent } = await setup({ failSend: "timed out" });
+  store.upsertContacts([{ id: PN, name: "Jan" }]);
+  const r = await call("versturen", { aan: PN, naam: "Jan", tekst: "x" });
+  assert.equal(r.json.status, "onbekend");
+  assert.match(r.json.let_op, /Niet zeker/);
+  assert.equal(sent.length, 0);
 });

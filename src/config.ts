@@ -13,6 +13,8 @@ export type Config = {
   retentionDays: number;
   sendMaxPerHour: number;
   approvalTtlMinutes: number;
+  /** versturen (one step, the client asks the user): uit, eigen (only to the linked account itself, for testing) or alle. */
+  directSend: "uit" | "eigen" | "alle";
   logLevel: string;
   baileysLogLevel: string;
   /** Mark the account unavailable after connecting, so the phone keeps its notifications. */
@@ -57,6 +59,13 @@ function bool(name: string, fallback: boolean): boolean {
   return ["1", "true", "yes", "on"].includes(raw.toLowerCase());
 }
 
+function directSendMode(raw: string | undefined): Config["directSend"] {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (v === "" ) return "eigen";
+  if (v === "uit" || v === "eigen" || v === "alle") return v;
+  throw new Error(`WA_DIRECT_SEND must be uit, eigen or alle, not "${raw}"`);
+}
+
 export function loadConfig(): Config {
   const token = process.env.WA_MCP_TOKEN ?? "";
   if (token.length < 32) {
@@ -86,6 +95,7 @@ export function loadConfig(): Config {
     retentionDays: int("WA_RETENTION_DAYS", 90, 1, 3650),
     sendMaxPerHour: int("WA_SEND_MAX_PER_HOUR", 20, 1, 500),
     approvalTtlMinutes: int("WA_APPROVAL_TTL_MINUTES", 30, 1, 240),
+    directSend: directSendMode(process.env.WA_DIRECT_SEND),
     logLevel: process.env.LOG_LEVEL ?? "info",
     baileysLogLevel: process.env.BAILEYS_LOG_LEVEL ?? "error",
     presenceUnavailable: bool("WA_PRESENCE_UNAVAILABLE", true),
