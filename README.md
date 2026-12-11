@@ -94,7 +94,10 @@ phone sent the key. Design and limits: `src/vaultcrypto.ts`, `src/vault.ts`, `sr
 - **Imports** (`src/import-chat.ts`) go through the running server when the vault is active, so only
   inside an open window.
 - **Backups.** Use `VACUUM INTO` (it stays encrypted); `.backup()` does not work on an encrypted database.
-- **What it does not stop.** Root on the machine during an open window; changed server code that waits
+- **What it does not stop.** A copy of the disk in the hands of someone who can also pose as this
+  server towards the phone: a locked server has no secret of its own, so whoever holds `vault.json`
+  and can deliver a request to the phone can ask the question themselves and gets the key at the
+  next approval. A copy alone stays closed. Also: root on the machine during an open window; changed server code that waits
   for the next unlock; whatever a session read while it was open. A key is wiped from memory at lock
   as well as Node allows, which is not a guarantee.
 - **Interop.** The phone side is Swift (the Dion app). `src/vault-vectors.json` holds test vectors
