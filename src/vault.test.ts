@@ -29,6 +29,7 @@ import {
   seal,
   subKey,
   type KeyPair,
+  type Sealed,
 } from "./vaultcrypto.ts";
 import { WhatsApp } from "./wa.ts";
 
@@ -464,4 +465,17 @@ test("a switch to active that was cut short is finished by the next unlock", asy
   assert.equal(dirHas(cfg.dataDir, "halverwege bericht"), false);
   rt2.close();
   void unlock;
+});
+
+test("the vectors the Dion app checks itself against still hold", () => {
+  const vectors = JSON.parse(readFileSync(new URL("./vault-vectors.json", import.meta.url), "utf8")) as {
+    name: string; phonePrivate: string; replyPrivate: string; ephPrivate: string; master: string;
+    challenge: { cid: string; eph: string; wrap: Sealed };
+  }[];
+  assert.ok(vectors.length >= 3);
+  for (const v of vectors) {
+    const reply = answerChallenge(privateFromX963(v.phonePrivate), INFO.wrapPhone, v.challenge);
+    const master = open([privateFromX963(v.replyPrivate), privateFromX963(v.ephPrivate)], INFO.reply(v.challenge.cid), reply);
+    assert.equal(master.toString("base64"), v.master, v.name);
+  }
 });

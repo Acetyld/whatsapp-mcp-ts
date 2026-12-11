@@ -66,6 +66,45 @@ Incoming photos, voice messages, audio files and videos (up to `WA_MEDIA_VIDEO_M
 | `LOG_LEVEL` / `BAILEYS_LOG_LEVEL` | `info` / `error` | |
 | `TZ` | `Europe/Amsterdam` | Times in tool input and output |
 
+## Vault (encrypted at rest)
+
+Without `data/vault.json` the server works as it always did. With one, the messages, the media, the
+outgoing files and the login (`auth.db`) can be encrypted and open only for a window after the owner's
+phone sent the key. Design and limits: `src/vaultcrypto.ts`, `src/vault.ts`, `src/runtime.ts`.
+
+- **Keys.** A random master key encrypts everything (SQLCipher through `better-sqlite3-multiple-ciphers`
+  for the two databases, AES-256-GCM per file). It is never on disk in the clear: `vault.json` holds it
+  in two envelopes, one for the phone's vault key (Secure Enclave, Face ID) and one for a recovery key
+  kept in a password manager. `state.db` stays plain and holds no content (the instance lock, counters).
+- **Modes.** `proef` (practice): nothing is encrypted, but every unlock answer is checked, so the whole
+  chain can be proven with the real phone first. `actief`: encrypted, the server starts locked.
+- **Locked.** The tools are listed but every call answers that the vault is closed. Once it has been
+  opened since the start, the WhatsApp connection stays up while locked: what comes in is sealed to
+  `data/inbox.sealed` with a public key (the server cannot read it back) and stored at the next unlock.
+  After a restart there is no login until the first unlock, so nothing is received until then; WhatsApp
+  keeps those messages for the linked device.
+- **Open.** `POST /vault/challenge` gives the question, the holder answers it, `POST /vault/unlock`
+  opens for `WA_VAULT_HOURS` (default 4). `GET /vault/status`, `POST /vault/lock`. These routes are for
+  mcp-gate on the docker network; they carry no secret and need none, an answer is only worth something
+  to this server.
+- **By hand** (`node src/vault-cli.ts`, inside the container): `new-recovery-key`, `init` (practice
+  mode; the phone's vault key must be signed by its device key), `activate` (encrypts everything),
+  `unlock` (break-glass), `deactivate` (decrypts everything, the way back), `lock`, `status`. The
+  recovery key is read from stdin only.
+- **Imports** (`src/import-chat.ts`) go through the running server when the vault is active, so only
+  inside an open window.
+- **Backups.** Use `VACUUM INTO` (it stays encrypted); `.backup()` does not work on an encrypted database.
+- **What it does not stop.** Root on the machine during an open window; changed server code that waits
+  for the next unlock; whatever a session read while it was open. A key is wiped from memory at lock
+  as well as Node allows, which is not a guarantee.
+- **Interop.** The phone side is Swift (the Dion app). `src/vault-vectors.json` holds test vectors
+  (`node scripts/vault-vectors.mjs`), `node scripts/vault-interop.mjs` compiles the app's
+  `VaultCrypto.swift` on a Mac and checks both directions.
+
+| Variable | Default | |
+|---|---|---|
+| `WA_VAULT_HOURS` | `4` | How long the vault stays open after an unlock |
+
 ## Development
 
 Node 22.18+ (runs the TypeScript directly).
