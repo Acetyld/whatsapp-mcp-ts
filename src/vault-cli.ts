@@ -27,7 +27,7 @@ export function localCall(method: string, path: string, body?: unknown): Promise
   const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { host: "127.0.0.1", port: Number(process.env.PORT ?? 47830), method, path, headers: { host, ...(data ? { "content-type": "application/json", "content-length": data.length } : {}) } },
+      { host: "127.0.0.1", port: Number(process.env.PORT ?? 47830), method, path, headers: { host, ...(process.env.WA_MCP_TOKEN ? { authorization: `Bearer ${process.env.WA_MCP_TOKEN}` } : {}), ...(data ? { "content-type": "application/json", "content-length": data.length } : {}) } },
       (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (c: Buffer) => chunks.push(c));

@@ -137,6 +137,12 @@ export function startHttp(
       send(res, 403, { error: "host not allowed" });
       return;
     }
+    // An import writes into the database: unlike the other vault routes it needs the token.
+    if (vault && url.pathname === "/vault/import" && !tokenMatches(req.headers.authorization, cfg.token)) {
+      log.warn({ path: url.pathname }, "unauthorized request");
+      send(res, 401, { error: "unauthorized" });
+      return;
+    }
     if (vault && url.pathname.startsWith("/vault/")) {
       await vaultRoute(req, res, url.pathname, vault, log);
       return;

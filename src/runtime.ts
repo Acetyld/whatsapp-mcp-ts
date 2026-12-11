@@ -8,7 +8,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Approvals } from "./approvals.ts";
 import type { Config } from "./config.ts";
-import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { isPlainDbFile, openDb, rekeyFile, type DB } from "./db.ts";
 import { runImport, type ImportArgs } from "./import-chat.ts";
@@ -23,6 +23,16 @@ import { Uploads } from "./uploads.ts";
 import { VaultError, wipe, type Challenge, type Vault, type VaultKeys } from "./vault.ts";
 import { fileOpen, fileSeal, isSealedFile } from "./vaultcrypto.ts";
 import type { WhatsApp } from "./wa.ts";
+
+function sealedOnDisk(file: string): boolean {
+  const fd = openSync(file, "r");
+  try {
+    const head = Buffer.alloc(4);
+    return readSync(fd, head, 0, 4, 0) === 4 && isSealedFile(head);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export const LOCKED_TEXT =
   "De WhatsApp-kluis is vergrendeld: de berichten zijn versleuteld en gaan pas open na goedkeuring in de Dion-app op Dions telefoon. Niets is uitgevoerd. Vraag Dion om goed te keuren en probeer het daarna opnieuw.";
@@ -230,12 +240,12 @@ export class Runtime {
       rekeyFile(authFile, null, keys.auth);
       databases++;
     }
-    files += this.eachStoredFile((buf) => (isSealedFile(buf) ? null : fileSeal(keys.media, buf)));
+    files += this.eachStoredFile(true, (buf) => (isSealedFile(buf) ? null : fileSeal(keys.media, buf)));
     return { databases, files };
   }
 
   /** Rewrites the stored media and outgoing files that `change` returns new content for. */
-  private eachStoredFile(change: (buf: Buffer) => Buffer | null): number {
+  private eachStoredFile(skipSealed: boolean, change: (buf: Buffer) => Buffer | null): number {
     let n = 0;
     for (const dir of ["media", "outgoing"]) {
       const full = path.join(this.cfg.dataDir, dir);
@@ -243,6 +253,8 @@ export class Runtime {
       for (const name of readdirSync(full)) {
         const file = path.join(full, name);
         if (name.endsWith(".tmp") || !statSync(file).isFile()) continue;
+        // Only the first bytes say whether a file is sealed: do not read a whole photo to find out.
+        if (sealedOnDisk(file) === skipSealed) continue;
         const out = change(readFileSync(file));
         if (!out) continue;
         writeFileSync(`${file}.tmp`, out, { mode: 0o600 });
@@ -358,7 +370,7 @@ export class Runtime {
       if (existsSync(dbFile) && !isPlainDbFile(dbFile)) rekeyFile(dbFile, again.db, null);
       const authFile = path.join(this.cfg.dataDir, "auth.db");
       if (existsSync(authFile) && !isPlainDbFile(authFile)) rekeyFile(authFile, again.auth, null);
-      this.eachStoredFile((buf) => (isSealedFile(buf) ? fileOpen(again.media, buf) : null));
+      this.eachStoredFile(false, (buf) => (isSealedFile(buf) ? fileOpen(again.media, buf) : null));
       this.vault.setMode("proef");
       this.inbox = null;
       this.wa.sink = null;

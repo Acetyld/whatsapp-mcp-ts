@@ -115,3 +115,30 @@ test("plan stores omitted media as its kind without a file", () => {
   assert.equal(p[0]!.p.fromMe, true);
   assert.throws(() => plan(parseExport(WEB_EXPORT), G, { Jij: "me" }), /onbekende afzenders/);
 });
+
+test("runImport with a vault key stores the export's files sealed, without one as they are", async () => {
+  const { mkdtempSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { runImport } = await import("./import-chat.ts");
+  const { fileOpen, isSealedFile } = await import("./vaultcrypto.ts");
+  for (const key of [Buffer.alloc(32, 7), null]) {
+    const dataDir = mkdtempSync(path.join(os.tmpdir(), "wa-imp-"));
+    const dir = path.join(dataDir, "import-x");
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, "_chat.txt"), EXPORT);
+    writeFileSync(path.join(dir, "names.json"), JSON.stringify(NAMES));
+    writeFileSync(path.join(dir, "00000017-PHOTO-2026-09-21-12-17-57.jpg"), "fotobytes uit de export");
+    const store = new Store(openMemoryDb());
+    const dry = runImport(store, dataDir, key, { dir, chat: G, names: path.join(dir, "names.json"), dry: true });
+    assert.equal(dry.dry, true);
+    const r = runImport(store, dataDir, key, { dir, chat: G, names: path.join(dir, "names.json") });
+    assert.ok(Number(r.toegevoegd) > 0 && Number(r.bestanden_opgeslagen) === 1, JSON.stringify(r));
+    const { readdirSync } = await import("node:fs");
+    const files = readdirSync(path.join(dataDir, "media"));
+    assert.equal(files.length, 1);
+    const stored = readFileSync(path.join(dataDir, "media", files[0]!));
+    assert.equal(isSealedFile(stored), key !== null);
+    assert.equal((key ? fileOpen(key, stored) : stored).toString(), "fotobytes uit de export");
+  }
+});
