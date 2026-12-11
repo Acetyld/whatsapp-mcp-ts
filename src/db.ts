@@ -162,7 +162,11 @@ export function openDb(dataDir: string): DB {
   db.pragma("synchronous = NORMAL");
   db.pragma("busy_timeout = 5000");
   db.pragma("foreign_keys = ON");
+  // Deleted rows are overwritten with zeros instead of left behind in free pages (per connection).
+  db.pragma("secure_delete = ON");
   migrate(db);
+  // The same for the search index: FTS5 keeps deleted terms until a merge unless told otherwise (stored in the index).
+  db.prepare("INSERT INTO messages_fts(messages_fts, rank) VALUES('secure-delete', 1)").run();
   return db;
 }
 
