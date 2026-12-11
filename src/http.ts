@@ -4,6 +4,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { Config } from "./config.ts";
 import type { Logger } from "./log.ts";
+import type { VaultStatus } from "./runtime.ts";
+import { VaultError, type Challenge } from "./vault.ts";
 
 const MAX_BODY = 1024 * 1024;
 
@@ -51,11 +53,52 @@ async function readJson(req: http.IncomingMessage): Promise<unknown> {
  * Streamable HTTP, stateless: every POST gets its own MCP server and transport, all sharing
  * the one WhatsApp connection. Bifrost sends the bearer token; nothing else may call /mcp.
  */
+/** What the gate in front of this server uses to open and close the vault (see runtime.ts). */
+export type VaultApi = {
+  status(): VaultStatus;
+  challenge(holder?: "phone" | "recovery"): Challenge;
+  unlock(cid: string, reply: unknown): Promise<VaultStatus>;
+  lock(reason?: string): boolean;
+};
+
+/**
+ * /vault/*: internal network only, like everything here, and without the bearer token on purpose.
+ * The gate has no token of this server, and nothing here needs one: a status and a challenge hold no
+ * secret, an unlock only works with an answer that the phone (or the recovery key) made for that one
+ * challenge, and a lock can only close.
+ */
+async function vaultRoute(req: http.IncomingMessage, res: http.ServerResponse, pathname: string, vault: VaultApi, log: Logger): Promise<void> {
+  try {
+    if (req.method === "GET" && pathname === "/vault/status") {
+      send(res, 200, vault.status());
+    } else if (req.method === "POST" && pathname === "/vault/challenge") {
+      const body = ((await readJson(req)) ?? {}) as { holder?: string };
+      send(res, 200, vault.challenge(body.holder === "recovery" ? "recovery" : "phone"));
+    } else if (req.method === "POST" && pathname === "/vault/unlock") {
+      const body = ((await readJson(req)) ?? {}) as { cid?: string; reply?: unknown };
+      send(res, 200, { ok: true, ...(await vault.unlock(String(body.cid ?? ""), body.reply)) });
+    } else if (req.method === "POST" && pathname === "/vault/lock") {
+      send(res, 200, { ok: true, locked: vault.lock("asked over http"), ...vault.status() });
+    } else {
+      send(res, 404, { error: "not found" });
+    }
+  } catch (err) {
+    if (err instanceof VaultError) {
+      log.warn({ path: pathname }, "vault request refused");
+      send(res, 400, { ok: false, error: err.message });
+      return;
+    }
+    log.error({ path: pathname, err: (err as Error).message }, "vault request failed");
+    send(res, (err as { status?: number }).status ?? 500, { ok: false, error: "internal error" });
+  }
+}
+
 export function startHttp(
   cfg: Config,
   log: Logger,
   makeServer: () => McpServer,
-  health: () => { state: string; silentMinutes: number | null; silenceAlarm: boolean },
+  health: () => { state: string; silentMinutes: number | null; silenceAlarm: boolean; vault?: VaultStatus },
+  vault?: VaultApi,
 ): http.Server {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -63,15 +106,25 @@ export function startHttp(
       // Internal network only; no names or numbers here. Used by the Docker healthcheck and
       // the gateway's maintenance check (state verbonden, silence alarm).
       const h = health();
-      send(res, 200, { ok: true, whatsapp: h.state, stil_minuten: h.silentMinutes, stil_alarm: h.silenceAlarm });
+      send(res, 200, {
+        ok: true,
+        whatsapp: h.state,
+        stil_minuten: h.silentMinutes,
+        stil_alarm: h.silenceAlarm,
+        ...(h.vault && h.vault.vault !== "geen" ? { kluis: h.vault.vault, kluis_open: h.vault.open, kluis_wachtend: h.vault.wachtend } : {}),
+      });
       return;
     }
-    if (url.pathname !== "/mcp") {
+    if (url.pathname !== "/mcp" && !(vault && url.pathname.startsWith("/vault/"))) {
       send(res, 404, { error: "not found" });
       return;
     }
     if (!hostAllowed(req.headers.host, cfg.allowedHosts)) {
       send(res, 403, { error: "host not allowed" });
+      return;
+    }
+    if (vault && url.pathname.startsWith("/vault/")) {
+      await vaultRoute(req, res, url.pathname, vault, log);
       return;
     }
     if (!tokenMatches(req.headers.authorization, cfg.token)) {

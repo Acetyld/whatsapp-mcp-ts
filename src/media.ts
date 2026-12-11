@@ -5,6 +5,7 @@ import type { Config } from "./config.ts";
 import type { Logger } from "./log.ts";
 import { parseMessage, toSeconds, type ParsedMessage } from "./parse.ts";
 import type { MessageRow, Store } from "./store.ts";
+import { fileOpen, fileSeal } from "./vaultcrypto.ts";
 
 /**
  * Photos and voice messages: downloaded when they arrive (the links expire), kept for a few days,
@@ -129,8 +130,18 @@ export class MediaStore {
   private queue: Promise<void> = Promise.resolve();
   /** Transcriptions run in their own queue: a slow CPU transcriber must not hold up downloads, whose links expire. */
   private trQueue: Promise<void> = Promise.resolve();
+  /** With a vault: the key the files are sealed with. Null without one (files stay as they are). */
+  private readonly key: Buffer | null;
+  /** Set when the vault locks: queued work is dropped, running work stops at its next step. */
+  private stopped = false;
 
-  constructor(cfg: Config, store: Store, log: Logger, deps: { download?: Download; fetchImpl?: typeof fetch } = {}) {
+  constructor(
+    cfg: Config,
+    store: Store,
+    log: Logger,
+    deps: { download?: Download; fetchImpl?: typeof fetch; key?: Buffer | null } = {},
+  ) {
+    this.key = deps.key ?? null;
     this.cfg = cfg;
     this.store = store;
     this.log = log;
@@ -174,16 +185,23 @@ export class MediaStore {
     return this.store.db;
   }
 
+  /** The vault locks: nothing queued may touch the database or the key after this. */
+  stop(): void {
+    this.stopped = true;
+  }
+
   private enqueue(job: () => Promise<void>): void {
-    this.queue = this.queue.then(job).catch((err: Error) => {
+    this.queue = this.queue.then(() => (this.stopped ? undefined : job())).catch((err: Error) => {
+      if (this.stopped) return;
       this.log.error({ error: err?.name ?? "Error" }, "media job failed");
     });
   }
 
   private enqueueTranscription(row: MediaRow): void {
     this.trQueue = this.trQueue
-      .then(() => this.transcribeOne(row))
+      .then(() => (this.stopped ? undefined : this.transcribeOne(row)))
       .catch((err: Error) => {
+        if (this.stopped) return;
         this.log.error({ error: err?.name ?? "Error" }, "transcription job failed");
       });
   }
@@ -265,13 +283,14 @@ export class MediaStore {
       this.log.warn({ kind: plan.kind, error: e?.name ?? "Error", statusCode: e?.output?.statusCode }, "media download failed");
       return;
     }
+    if (this.stopped) return;
     if (buf.length > limit) {
       this.log.info({ kind: plan.kind, bytes: buf.length }, "media skipped, too large");
       return;
     }
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const file = `${safeName(p.id)}${p.fromMe ? "-me" : ""}.${extFor(plan.mime, plan.kind)}`;
-    writeFileSync(path.join(this.dir, file), buf, { mode: 0o600 });
+    writeFileSync(path.join(this.dir, file), fileSeal(this.key, buf), { mode: 0o600 });
     let state: string | null = null;
     if (plan.kind === "voice") {
       if (!transcribe) state = "overgeslagen";
@@ -311,7 +330,7 @@ export class MediaStore {
     };
     let bytes: Buffer;
     try {
-      bytes = readFileSync(path.join(this.dir, path.basename(row.file)));
+      bytes = fileOpen(this.key, readFileSync(path.join(this.dir, path.basename(row.file))));
     } catch {
       fail("bestand ontbreekt");
       return;
@@ -340,10 +359,13 @@ export class MediaStore {
       }
       text = json.text.trim();
     } catch (err) {
+      if (this.stopped) return;
       const name = (err as Error)?.name;
       fail(name === "TimeoutError" || name === "AbortError" ? "time-out" : "niet bereikbaar");
       return;
     }
+    // The vault locked while the transcriber worked: the row stays 'wacht' and is done at the next unlock.
+    if (this.stopped) return;
     this.db.transaction(() => {
       if (text) {
         this.db
@@ -458,7 +480,7 @@ export class MediaStore {
     }
     let bytes: Buffer;
     try {
-      bytes = readFileSync(path.join(this.dir, path.basename(row.file)));
+      bytes = fileOpen(this.key, readFileSync(path.join(this.dir, path.basename(row.file))));
     } catch {
       throw new Error("het bestand ontbreekt op de schijf");
     }

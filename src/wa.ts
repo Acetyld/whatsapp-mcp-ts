@@ -9,6 +9,7 @@ import makeWASocket, {
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
   normalizeMessageContent,
+  proto,
   useSqliteAuthState,
   WAMessageStubType,
   type AnyMessageContent,
@@ -21,6 +22,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { Config } from "./config.ts";
+import { openAuthDb, type DB } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { MediaStore } from "./media.ts";
 import { describeContent, parseMessage, toSeconds } from "./parse.ts";
@@ -52,10 +54,24 @@ export function isSendableJid(jid: string): boolean {
   return false;
 }
 
+/** Where the lease and the time of the last message live: readable while the vault is locked. */
+export type MetaStore = { getMeta(key: string): string | null; setMeta(key: string, value: string): void };
+
+/** The events that carry content. While the vault is locked they go to the sealed inbox instead of the store. */
+type DataHandler = (arg: never, at: number) => unknown;
+
 export class WhatsApp {
   readonly cfg: Config;
-  readonly store: Store;
   readonly log: Logger;
+  readonly meta: MetaStore;
+  /** The messages database. Null while the vault is locked. */
+  store: Store | null = null;
+  /** Takes the events that arrive while locked (the sealed inbox). Set by main.ts when there is a vault. */
+  sink: ((event: string, arg: unknown, at: number) => void) | null = null;
+  /** The key of the login database: undefined without a vault, null while it has never been unlocked. */
+  authKey: Buffer | null | undefined = undefined;
+  private handlers = new Map<string, DataHandler>();
+  private replaying = false;
   sock: WASocket | null = null;
   /** On-demand history requests to the phone, by their request id: what came back so far. */
   private historyRequests = new Map<
@@ -84,12 +100,36 @@ export class WhatsApp {
   private lastQrAt = 0;
   private stopped = false;
 
-  constructor(cfg: Config, store: Store, log: Logger) {
+  constructor(cfg: Config, log: Logger, meta: MetaStore) {
     this.cfg = cfg;
-    this.store = store;
     this.log = log;
-    const last = store.getMeta("last_inbound_at");
+    this.meta = meta;
+    const last = meta.getMeta("last_inbound_at");
     this.lastInboundAt = last ? Number(last) : null;
+    this.defineHandlers();
+  }
+
+  private get st(): Store {
+    if (!this.store) throw new Error("de WhatsApp-kluis is vergrendeld");
+    return this.store;
+  }
+
+  /** The vault opened: from here on events are stored directly. */
+  attach(store: Store, media: MediaStore | null): void {
+    this.store = store;
+    this.media = media;
+    if (this.me.jid && this.me.lid) store.addLidMapping(this.me.lid, this.me.jid);
+    store.ownJid = this.me.jid;
+  }
+
+  /** The vault locked: from here on events go to the sealed inbox. */
+  detach(): void {
+    this.store = null;
+    this.media = null;
+  }
+
+  get started(): boolean {
+    return this.sock !== null;
   }
 
   private setState(s: ConnState, error?: string | null): void {
@@ -119,8 +159,14 @@ export class WhatsApp {
 
   async start(): Promise<void> {
     this.checkPresencePatch();
-    const auth = await useSqliteAuthState({ dbPath: path.join(this.cfg.dataDir, "auth.db") });
-    this.closeAuth = auth.close;
+    if (this.authKey === null) throw new Error("de WhatsApp-kluis is nog niet ontgrendeld: de login kan niet worden geopend");
+    const authDb: DB = openAuthDb(this.cfg.dataDir, this.authKey);
+    const auth = await useSqliteAuthState({ dbPath: path.join(this.cfg.dataDir, "auth.db"), database: authDb });
+    this.closeAuth = () => {
+      auth.close();
+      // Baileys only closes a handle it opened itself.
+      if (authDb.open) authDb.close();
+    };
     this.registered = Boolean(auth.state.creds.registered || auth.state.creds.me?.id);
 
     let version: [number, number, number] | undefined;
@@ -161,9 +207,9 @@ export class WhatsApp {
       // re-send it as ours (Baileys advisory, fixed in 7.0.2 with this rule).
       getMessage: async (key) => {
         if (!key.id) return undefined;
-        return this.store.getWAMessage(key.id, { fromMeOnly: true })?.message ?? undefined;
+        return this.store?.getWAMessage(key.id, { fromMeOnly: true })?.message ?? undefined;
       },
-      cachedGroupMetadata: async (jid) => this.store.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined,
+      cachedGroupMetadata: async (jid) => this.store?.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined,
     });
     this.sock = sock;
 
@@ -172,83 +218,7 @@ export class WhatsApp {
       this.registered = Boolean(auth.state.creds.registered || auth.state.creds.me?.id);
     });
     this.on(sock, "connection.update", (u) => this.onConnection(u));
-    this.on(sock, "messages.upsert", ({ messages, type }) => this.onMessages(messages, type));
-    this.on(sock, "messages.update", (updates) => this.onMessageUpdates(updates));
-    this.on(sock, "messages.reaction", (list) => {
-      for (const r of list) {
-        if (!r.key.id) continue;
-        const reactor = r.reaction.key?.fromMe
-          ? "me"
-          : (r.reaction.key?.participant || r.reaction.key?.remoteJid || "unknown");
-        const ms = toSeconds(r.reaction.senderTimestampMs);
-        this.store.applyReaction(r.key.id, reactor, r.reaction.text ?? "", ms ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000));
-      }
-    });
-    this.on(sock, "messages.delete", (d) => {
-      if ("all" in d) this.store.deleteChat(d.jid);
-      else {
-        for (const k of d.keys) {
-          if (!k.id) continue;
-          this.store.applyRevoke(k.id, Math.floor(Date.now() / 1000));
-          this.media?.remove(k.id);
-        }
-      }
-    });
-    this.on(sock, "chats.upsert", (chats) => this.onChats(chats));
-    this.on(sock, "chats.update", (chats) => this.onChats(chats));
-    this.on(sock, "chats.delete", (jids) => jids.forEach((j) => this.store.deleteChat(j)));
-    this.on(sock, "contacts.upsert", (c) => this.store.upsertContacts(c));
-    this.on(sock, "contacts.update", (c) => this.store.upsertContacts(c));
-    this.on(sock, "lid-mapping.update", (m) => this.store.addLidMapping(m.lid, m.pn));
-    // History sync: names, chats and LID mappings only. Messages from before the pairing are
-    // not stored (privacy choice); new messages arrive through messages.upsert.
-    this.on(sock, "messaging-history.set", (h) => {
-      for (const m of h.lidPnMappings ?? []) this.store.addLidMapping(m.lid, m.pn);
-      this.store.upsertContacts(h.contacts);
-      this.onChats(h.chats);
-      // The answer to our own geschiedenis_ophalen request: store its messages (only that chat).
-      const req = h.peerDataRequestSessionId ? this.historyRequests.get(h.peerDataRequestSessionId) : undefined;
-      this.log.info(
-        { messages: h.messages?.length ?? 0, chats: h.chats?.length ?? 0, onDemand: Boolean(h.peerDataRequestSessionId), ours: Boolean(req) },
-        "history sync",
-      );
-      if (req) {
-        for (const msg of h.messages ?? []) {
-          req.received++;
-          try {
-            const p = parseMessage(msg);
-            if (p.type !== "message" || this.store.canonical(p.chatJid, p.chatAlt) !== req.chat) continue;
-            if (this.store.saveMessage(p, msg)) {
-              req.stored++;
-              // Old history can be huge: media only when asked, and only a few voice messages transcribed.
-              if (req.media) {
-                const voice = p.kind === "voice" || p.kind === "audio";
-                const transcribe = !voice || req.voiceLeft > 0;
-                if (voice) {
-                  if (transcribe) req.voiceLeft--;
-                  else req.voiceSkipped++;
-                }
-                this.media?.handle(p, msg, { transcribe });
-              }
-            }
-          } catch {
-            // One unreadable message must not drop the rest.
-          }
-        }
-        req.done();
-      }
-    });
-    this.on(sock, "groups.upsert", (groups) => {
-      for (const g of groups) this.store.setGroupMeta(g.id, g.subject ?? null, g);
-    });
-    this.on(sock, "groups.update", (groups) => {
-      for (const g of groups) {
-        if (!g.id) continue;
-        if (g.subject) this.store.upsertChat(g.id, { name: g.subject });
-        this.store.invalidateGroupMeta(g.id);
-      }
-    });
-    this.on(sock, "group-participants.update", (u) => this.store.invalidateGroupMeta(u.id));
+    this.bindData(sock);
 
     if (this.registered) {
       this.setState("verbinden");
@@ -271,7 +241,7 @@ export class WhatsApp {
   ): Promise<{ gevraagd: number; ontvangen: number; opgeslagen: number; antwoord: boolean; spraak_overgeslagen: number }> {
     const waitMs = opts.waitMs ?? 30_000;
     if (!this.sock || this.state !== "verbonden") throw new Error("niet verbonden met WhatsApp");
-    const anchor = this.store.db
+    const anchor = this.st.db
       .prepare(
         `SELECT id, from_me, ts FROM messages WHERE chat_jid = ? AND raw IS NOT NULL AND id NOT LIKE 'import-%'
          ORDER BY ts ASC LIMIT 1`,
@@ -319,6 +289,149 @@ export class WhatsApp {
     return this.sock.updateMediaMessage(msg);
   }
 
+  /**
+   * The handlers for events with content. Defined once, apart from the socket, so the sealed inbox
+   * can be read in before WhatsApp is connected.
+   */
+  private defineHandlers(): void {
+    this.define("messages.upsert", ({ messages, type }) => this.onMessages(messages, type));
+    this.define("messages.update", (updates, at) => this.onMessageUpdates(updates, at));
+    this.define("messages.reaction", (list, at) => {
+      for (const r of list) {
+        if (!r.key.id) continue;
+        const reactor = r.reaction.key?.fromMe
+          ? "me"
+          : (r.reaction.key?.participant || r.reaction.key?.remoteJid || "unknown");
+        const ms = toSeconds(r.reaction.senderTimestampMs);
+        this.st.applyReaction(r.key.id, reactor, r.reaction.text ?? "", ms ? Math.floor(ms / 1000) : at);
+      }
+    });
+    this.define("messages.delete", (d, at) => {
+      if ("all" in d) this.st.deleteChat(d.jid);
+      else {
+        for (const k of d.keys) {
+          if (!k.id) continue;
+          this.st.applyRevoke(k.id, at);
+          this.media?.remove(k.id);
+        }
+      }
+    });
+    this.define("chats.upsert", (chats) => this.onChats(chats));
+    this.define("chats.update", (chats) => this.onChats(chats));
+    this.define("chats.delete", (jids) => jids.forEach((j) => this.st.deleteChat(j)));
+    this.define("contacts.upsert", (c) => this.st.upsertContacts(c));
+    this.define("contacts.update", (c) => this.st.upsertContacts(c));
+    this.define("lid-mapping.update", (m) => this.st.addLidMapping(m.lid, m.pn));
+    // History sync: names, chats and LID mappings only. Messages from before the pairing are
+    // not stored (privacy choice); new messages arrive through messages.upsert.
+    this.define("messaging-history.set", (h) => {
+      for (const m of h.lidPnMappings ?? []) this.st.addLidMapping(m.lid, m.pn);
+      this.st.upsertContacts(h.contacts ?? []);
+      this.onChats(h.chats ?? []);
+      // The answer to our own geschiedenis_ophalen request: store its messages (only that chat).
+      const req = h.peerDataRequestSessionId ? this.historyRequests.get(h.peerDataRequestSessionId) : undefined;
+      this.log.info(
+        { messages: h.messages?.length ?? 0, chats: h.chats?.length ?? 0, onDemand: Boolean(h.peerDataRequestSessionId), ours: Boolean(req) },
+        "history sync",
+      );
+      if (req) {
+        for (const msg of h.messages ?? []) {
+          req.received++;
+          try {
+            const p = parseMessage(msg);
+            if (p.type !== "message" || this.st.canonical(p.chatJid, p.chatAlt) !== req.chat) continue;
+            if (this.st.saveMessage(p, msg)) {
+              req.stored++;
+              // Old history can be huge: media only when asked, and only a few voice messages transcribed.
+              if (req.media) {
+                const voice = p.kind === "voice" || p.kind === "audio";
+                const transcribe = !voice || req.voiceLeft > 0;
+                if (voice) {
+                  if (transcribe) req.voiceLeft--;
+                  else req.voiceSkipped++;
+                }
+                this.media?.handle(p, msg, { transcribe });
+              }
+            }
+          } catch {
+            // One unreadable message must not drop the rest.
+          }
+        }
+        req.done();
+      }
+    });
+    this.define("groups.upsert", (groups) => {
+      for (const g of groups) this.st.setGroupMeta(g.id, g.subject ?? null, g);
+    });
+    this.define("groups.update", (groups) => {
+      for (const g of groups) {
+        if (!g.id) continue;
+        if (g.subject) this.st.upsertChat(g.id, { name: g.subject });
+        this.st.invalidateGroupMeta(g.id);
+      }
+    });
+    this.define("group-participants.update", (u) => this.st.invalidateGroupMeta(u.id));
+  }
+
+  private define<K extends keyof BaileysEventMap>(event: K, fn: (arg: BaileysEventMap[K], at: number) => unknown): void {
+    this.handlers.set(event, fn as DataHandler);
+  }
+
+  /**
+   * With the vault open a content event is handled at once; locked, it is sealed into the inbox and
+   * handled at the next unlock (replay), with the time it came in.
+   */
+  private bindData(sock: WASocket): void {
+    for (const event of this.handlers.keys()) {
+      this.on(sock, event as keyof BaileysEventMap, (arg) => this.ingest(event, arg));
+    }
+  }
+
+  /** One content event as it comes off the socket: stored at once, or sealed when the vault is locked. */
+  ingest(event: string, arg: unknown, at: number = Math.floor(Date.now() / 1000)): unknown {
+    const fn = this.handlers.get(event) as ((arg: unknown, at: number) => unknown) | undefined;
+    if (!fn) return undefined;
+    if (this.store) return fn(arg, at);
+    this.seal(event, arg, at);
+    return undefined;
+  }
+
+  private seal(event: string, arg: unknown, at: number): void {
+    if (!this.sink) return;
+    let packed: unknown = arg;
+    if (event === "messages.upsert") {
+      // As protobuf bytes, the form the store keeps too: JSON would lose the 64-bit numbers.
+      const a = arg as BaileysEventMap["messages.upsert"];
+      packed = {
+        type: a.type,
+        messages: a.messages.map((m) => Buffer.from(proto.WebMessageInfo.encode(m as proto.IWebMessageInfo).finish())),
+      };
+      for (const m of a.messages) if (!m.key?.fromMe && m.message) this.markInbound(toSeconds(m.messageTimestamp) || at);
+    } else if (event === "messaging-history.set") {
+      // Messages from a history sync are never stored (only on our own request, which needs an open vault).
+      const h = arg as BaileysEventMap["messaging-history.set"];
+      packed = { contacts: h.contacts, chats: h.chats, lidPnMappings: h.lidPnMappings, messages: [] };
+    }
+    this.sink(event, packed, at);
+  }
+
+  /** One event from the sealed inbox, handled as when it came in. Media is fetched afterwards (backfill). */
+  replay(event: string, arg: unknown, at: number): void {
+    const fn = this.handlers.get(event);
+    if (!fn) return;
+    let a = arg;
+    if (event === "messages.upsert") {
+      const p = arg as { type: string; messages: Uint8Array[] };
+      a = { type: p.type, messages: p.messages.map((b) => proto.WebMessageInfo.decode(b) as WAMessage) };
+    }
+    this.replaying = true;
+    try {
+      fn(a as never, at);
+    } finally {
+      this.replaying = false;
+    }
+  }
+
   private on<K extends keyof BaileysEventMap>(sock: WASocket, event: K, fn: (arg: BaileysEventMap[K]) => unknown): void {
     sock.ev.on(event, (arg: BaileysEventMap[K]) => {
       const report = (err: unknown) =>
@@ -357,8 +470,10 @@ export class WhatsApp {
         lid: user?.lid ? jidNormalizedUser(user.lid) : null,
         name: user?.name ?? user?.notify ?? null,
       };
-      if (this.me.jid && this.me.lid) this.store.addLidMapping(this.me.lid, this.me.jid);
-      this.store.ownJid = this.me.jid;
+      if (this.store) {
+        if (this.me.jid && this.me.lid) this.store.addLidMapping(this.me.lid, this.me.jid);
+        this.store.ownJid = this.me.jid;
+      }
       this.setState("verbonden", null);
       void this.goUnavailable();
       this.onOpen?.();
@@ -402,7 +517,7 @@ export class WhatsApp {
       // conversationTimestamp is when the chat last had activity: lets chats list (and find) every chat
       // from the initial sync, also before a message is stored there.
       const ts = toSeconds(c.conversationTimestamp);
-      this.store.upsertChat(c.id, {
+      this.st.upsertChat(c.id, {
         name: c.name ?? null,
         archived: c.archived ?? null,
         lastMessageAt: ts > 0 ? ts : null,
@@ -417,22 +532,23 @@ export class WhatsApp {
         const p = parseMessage(msg);
         switch (p.type) {
           case "message":
-            if (this.store.saveMessage(p, msg)) {
+            if (this.st.saveMessage(p, msg)) {
               stored++;
               if (!p.fromMe) this.markInbound(p.ts);
               // Fire and forget: the queue inside MediaStore does the work, one file at a time.
-              this.media?.handle(p, msg);
+              // Not during a replay of the inbox: a later event may delete this message again.
+              if (!this.replaying) this.media?.handle(p, msg);
             }
             break;
           case "edit":
-            this.store.applyEdit(p.targetId, p.text, p.ts);
+            this.st.applyEdit(p.targetId, p.text, p.ts);
             break;
           case "revoke":
-            this.store.applyRevoke(p.targetId, p.ts);
+            this.st.applyRevoke(p.targetId, p.ts);
             this.media?.remove(p.targetId);
             break;
           case "reaction":
-            this.store.applyReaction(p.targetId, p.reactorJid, p.emoji, p.ts);
+            this.st.applyReaction(p.targetId, p.reactorJid, p.emoji, p.ts);
             break;
           case "ignore":
             break;
@@ -444,18 +560,18 @@ export class WhatsApp {
     if (stored) this.log.info({ type, stored, received: messages.length }, "messages stored");
   }
 
-  private onMessageUpdates(updates: BaileysEventMap["messages.update"]): void {
+  private onMessageUpdates(updates: BaileysEventMap["messages.update"], at: number): void {
     for (const { key, update } of updates) {
       if (!key.id) continue;
       if (update.messageStubType === WAMessageStubType.REVOKE && update.message === null) {
-        this.store.applyRevoke(key.id, Math.floor(Date.now() / 1000));
+        this.st.applyRevoke(key.id, at);
         this.media?.remove(key.id);
         continue;
       }
       const edited = update.message?.editedMessage?.message;
       if (edited) {
         const d = describeContent(normalizeMessageContent(edited));
-        this.store.applyEdit(key.id, d?.text ?? null, toSeconds(update.messageTimestamp) || Math.floor(Date.now() / 1000));
+        this.st.applyEdit(key.id, d?.text ?? null, toSeconds(update.messageTimestamp) || at);
       }
     }
   }
@@ -463,7 +579,7 @@ export class WhatsApp {
   private markInbound(ts: number): void {
     const t = Math.max(ts, this.lastInboundAt ?? 0);
     this.lastInboundAt = t;
-    this.store.setMeta("last_inbound_at", String(t));
+    this.meta.setMeta("last_inbound_at", String(t));
   }
 
   private sendPairingRequest(): void {
@@ -540,7 +656,7 @@ export class WhatsApp {
 
   /** Group metadata with a cache and one fetch per group at a time. */
   async groupMetadata(jid: string): Promise<GroupMetadata | null> {
-    const cached = this.store.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE);
+    const cached = this.st.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE);
     if (cached) return cached;
     const inFlight = this.groupFetches.get(jid);
     if (inFlight) return inFlight;
@@ -548,7 +664,7 @@ export class WhatsApp {
     const p = sock
       .groupMetadata(jid)
       .then((meta) => {
-        this.store.setGroupMeta(jid, meta.subject ?? null, meta);
+        this.st.setGroupMeta(jid, meta.subject ?? null, meta);
         return meta;
       })
       .catch((err: Error) => {
@@ -588,7 +704,7 @@ export class WhatsApp {
 
   async sendText(jid: string, text: string, quotedId: string | null): Promise<string> {
     const sock = this.ensureConnected();
-    const quoted = quotedId ? this.store.getWAMessage(quotedId) : null;
+    const quoted = quotedId ? this.st.getWAMessage(quotedId) : null;
     if (quotedId && !quoted) throw new Error(`bericht ${quotedId} om te citeren niet gevonden`);
     const sent = await sock.sendMessage(jid, { text }, quoted ? { quoted } : {});
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
@@ -605,7 +721,7 @@ export class WhatsApp {
     quotedId: string | null,
   ): Promise<string> {
     const sock = this.ensureConnected();
-    const quoted = quotedId ? this.store.getWAMessage(quotedId) : null;
+    const quoted = quotedId ? this.st.getWAMessage(quotedId) : null;
     if (quotedId && !quoted) throw new Error(`bericht ${quotedId} om te citeren niet gevonden`);
     const cap = caption.trim() ? { caption } : {};
     const as = sendAs(file.soort);

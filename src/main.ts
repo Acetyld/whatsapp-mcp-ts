@@ -1,14 +1,10 @@
-import { Approvals } from "./approvals.ts";
 import { loadConfig } from "./config.ts";
-import { openDb } from "./db.ts";
 import { startHttp } from "./http.ts";
 import { Lease } from "./lease.ts";
 import { makeLogger } from "./log.ts";
-import { MediaStore } from "./media.ts";
-import { Queries } from "./queries.ts";
-import { Store } from "./store.ts";
-import { buildServer } from "./tools.ts";
-import { Uploads } from "./uploads.ts";
+import { Runtime } from "./runtime.ts";
+import { State } from "./state.ts";
+import { Vault } from "./vault.ts";
 import { WhatsApp } from "./wa.ts";
 
 const cfg = loadConfig();
@@ -16,20 +12,15 @@ const log = makeLogger(cfg.logLevel);
 
 process.umask(0o077);
 
-const db = openDb(cfg.dataDir);
-const store = new Store(db);
-const lease = new Lease(store);
+// The lease and the health figures live in a small plain database, so they work while the vault is locked.
+const state = State.open(cfg.dataDir);
+const lease = new Lease(state);
 await lease.acquire(90_000, (m) => log.warn(m));
 
-const approvals = new Approvals(store, { ttlMinutes: cfg.approvalTtlMinutes, maxPerHour: cfg.sendMaxPerHour });
-approvals.expireAllOnStart();
-const queries = new Queries(store);
-const media = new MediaStore(cfg, store, log);
-const uploads = new Uploads({ url: cfg.uploadsUrl, token: cfg.uploadsToken, dataDir: cfg.dataDir });
-// Files of proposals that lapsed on the restart above.
-uploads.sweep(approvals.filesInUse());
-const wa = new WhatsApp(cfg, store, log);
-wa.media = media;
+// No vault.json: nothing is encrypted and everything works as before. A damaged one stops the server here.
+const vault = Vault.load(cfg.dataDir);
+const wa = new WhatsApp(cfg, log, state);
+const runtime = new Runtime({ cfg, log, state, vault, wa });
 
 let httpServer: import("node:http").Server | null = null;
 let shuttingDown = false;
@@ -44,7 +35,8 @@ async function shutdown(code: number, reason: string): Promise<void> {
     await wa.stop();
   } finally {
     lease.release();
-    db.close();
+    runtime.close();
+    state.db.close();
     process.exit(code);
   }
 }
@@ -54,45 +46,21 @@ lease.startBeat(() => {
   void shutdown(1, "lease lost");
 });
 
-function prune(): void {
-  try {
-    const r = store.prune(cfg.retentionDays);
-    if (r.messages || r.reactions || r.proposals) log.info(r, "retention prune");
-    const m = media.prune();
-    if (m.files) log.info(m, "media prune");
-  } catch (err) {
-    log.error({ err: (err as Error).message }, "retention prune failed");
-  }
-}
-prune();
-setInterval(prune, 6 * 3600 * 1000).unref();
-// Voice messages whose transcription did not happen yet (restart, endpoint down): try again.
-media.retryPending();
-// Files that never came in (before media was on, the server was down, or the link had expired):
-// fetch them once the connection is open, so an expired link can be asked again from the phone.
-media.setReupload((m) => wa.reupload(m));
-let backfilled = false;
-wa.onOpen = () => {
-  if (backfilled) return;
-  backfilled = true;
-  const n = media.backfill();
-  if (n) log.info({ queued: n }, "media backfill");
-};
-setInterval(() => media.retryPending(), 10 * 60 * 1000).unref();
-
 httpServer = startHttp(
   cfg,
   log,
-  () => buildServer({ cfg, wa, queries, approvals, media, uploads, log }),
+  () => runtime.makeServer(),
   () => ({
-    state: wa.state,
+    state: runtime.encrypted && !wa.started ? "vergrendeld" : wa.state,
     silentMinutes: wa.lastInboundAt ? Math.floor((Date.now() / 1000 - wa.lastInboundAt) / 60) : null,
     silenceAlarm:
       cfg.silenceAlarmMinutes > 0 &&
       wa.state === "verbonden" &&
       wa.lastInboundAt !== null &&
       Date.now() / 1000 - wa.lastInboundAt > cfg.silenceAlarmMinutes * 60,
+    vault: runtime.status(),
   }),
+  runtime,
 );
 
 process.on("SIGTERM", () => void shutdown(0, "SIGTERM"));
@@ -105,4 +73,4 @@ process.on("uncaughtException", (err) => {
   void shutdown(1, "uncaught exception");
 });
 
-await wa.start();
+await runtime.start();

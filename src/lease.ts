@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Store } from "./store.ts";
+import type { DB } from "./db.ts";
 
 const STALE_MS = 45_000;
 const BEAT_MS = 15_000;
@@ -12,12 +12,15 @@ type LeaseValue = { token: string; at: number };
  * container restart (the new process is PID 1 again), so the lease is a heartbeat row in the
  * database: it is free once nobody renewed it for 45 s.
  */
+/** Anything with a meta table: the state database in the server, the messages store in older tests. */
+export type LeaseStore = { db: DB; getMeta(key: string): string | null; setMeta(key: string, value: string): void };
+
 export class Lease {
-  readonly store: Store;
+  readonly store: LeaseStore;
   readonly token = randomUUID();
   private timer: NodeJS.Timeout | null = null;
 
-  constructor(store: Store) {
+  constructor(store: LeaseStore) {
     this.store = store;
   }
 

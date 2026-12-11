@@ -155,18 +155,89 @@ const MIGRATIONS: string[] = [
   `,
 ];
 
-export function openDb(dataDir: string): DB {
+/**
+ * With a key the file is encrypted (SQLCipher 4 format: AES-256 per page with an HMAC, the WAL too).
+ * The key is the raw 32 bytes, no passphrase. A wrong key shows on the first read, so read at once.
+ */
+export function applyKey(db: DB, key: Buffer | null | undefined): void {
+  if (!key) return;
+  if (key.length !== 32) throw new Error("the database key must be 32 bytes");
+  db.pragma("cipher = 'sqlcipher'");
+  db.pragma("legacy = 4");
+  db.pragma(`key = "x'${key.toString("hex")}'"`);
+  // Sorts and temporary indexes stay in memory instead of in unencrypted temp files.
+  db.pragma("temp_store = MEMORY");
+  db.prepare("SELECT count(*) FROM sqlite_master").get();
+}
+
+export function openDb(dataDir: string, key?: Buffer | null): DB {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const db = new Database(path.join(dataDir, "whatsapp.db"));
+  try {
+    applyKey(db, key);
+    db.pragma("journal_mode = WAL");
+    db.pragma("synchronous = NORMAL");
+    db.pragma("busy_timeout = 5000");
+    db.pragma("foreign_keys = ON");
+    // Deleted rows are overwritten with zeros instead of left behind in free pages (per connection).
+    db.pragma("secure_delete = ON");
+    migrate(db);
+    // The same for the search index: FTS5 keeps deleted terms until a merge unless told otherwise (stored in the index).
+    db.prepare("INSERT INTO messages_fts(messages_fts, rank) VALUES('secure-delete', 1)").run();
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  return db;
+}
+
+/** The WhatsApp login (Baileys keeps its own tables in it). Encrypted when there is a key. */
+export function openAuthDb(dataDir: string, key?: Buffer | null): DB {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const db = new Database(path.join(dataDir, "auth.db"));
+  try {
+    applyKey(db, key);
+    db.pragma("secure_delete = ON");
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  return db;
+}
+
+/**
+ * Encrypts an existing plain database file in place, or decrypts it again (the way back). The file
+ * must not be open anywhere else. WAL files are folded in first, so no plain page stays behind.
+ */
+export function rekeyFile(file: string, from: Buffer | null, to: Buffer | null): void {
+  const db = new Database(file);
+  try {
+    applyKey(db, from);
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    db.pragma("journal_mode = DELETE");
+    if (to) {
+      if (to.length !== 32) throw new Error("the database key must be 32 bytes");
+      if (!from) {
+        db.pragma("cipher = 'sqlcipher'");
+        db.pragma("legacy = 4");
+      }
+      db.pragma(`rekey = "x'${to.toString("hex")}'"`);
+    } else {
+      db.pragma("rekey = ''");
+    }
+    db.pragma("journal_mode = WAL");
+  } finally {
+    db.close();
+  }
+}
+
+/** Small things that must work while the vault is locked: the lease and the time of the last message. Never content. */
+export function openStateDb(dataDir: string): DB {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const db = new Database(path.join(dataDir, "state.db"));
   db.pragma("journal_mode = WAL");
-  db.pragma("synchronous = NORMAL");
   db.pragma("busy_timeout = 5000");
-  db.pragma("foreign_keys = ON");
-  // Deleted rows are overwritten with zeros instead of left behind in free pages (per connection).
-  db.pragma("secure_delete = ON");
-  migrate(db);
-  // The same for the search index: FTS5 keeps deleted terms until a merge unless told otherwise (stored in the index).
-  db.prepare("INSERT INTO messages_fts(messages_fts, rank) VALUES('secure-delete', 1)").run();
+  db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
   return db;
 }
 

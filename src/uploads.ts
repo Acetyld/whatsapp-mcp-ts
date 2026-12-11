@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileOpen, fileSeal } from "./vaultcrypto.ts";
 
 /**
  * Files to send, from the gateway's upload service (`uploads` on the Bifrost gateway). The AI client asks
@@ -51,8 +52,11 @@ export class Uploads {
   readonly token: string;
   readonly dir: string;
   private readonly fetchImpl: typeof fetch;
+  /** With a vault: files waiting to be sent are sealed like the media files. */
+  private readonly key: Buffer | null;
 
-  constructor(opts: { url: string; token: string; dataDir: string; fetchImpl?: typeof fetch }) {
+  constructor(opts: { url: string; token: string; dataDir: string; fetchImpl?: typeof fetch; key?: Buffer | null }) {
+    this.key = opts.key ?? null;
     this.url = opts.url.replace(/\/+$/, "");
     this.token = opts.token;
     this.dir = path.join(opts.dataDir, "outgoing");
@@ -90,7 +94,7 @@ export class Uploads {
     if (!name || !soort) throw new Error("de uploaddienst gaf geen naam of soort mee");
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const file = `${randomBytes(8).toString("hex")}.bin`;
-    writeFileSync(path.join(this.dir, file), buf, { mode: 0o600 });
+    writeFileSync(path.join(this.dir, file), fileSeal(this.key, buf), { mode: 0o600 });
     return {
       upload_id: clean,
       file,
@@ -103,7 +107,7 @@ export class Uploads {
   }
 
   read(file: string): Buffer {
-    return readFileSync(path.join(this.dir, path.basename(file)));
+    return fileOpen(this.key, readFileSync(path.join(this.dir, path.basename(file))));
   }
 
   remove(file: string | null | undefined): void {

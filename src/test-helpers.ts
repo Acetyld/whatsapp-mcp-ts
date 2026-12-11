@@ -66,6 +66,7 @@ export function testConfig(over: Partial<Config> = {}): Config {
     transcribeMaxSeconds: 900,
     uploadsUrl: "",
     uploadsToken: "",
+    vaultHours: 4,
     ...over,
   };
 }

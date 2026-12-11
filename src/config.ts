@@ -41,6 +41,8 @@ export type Config = {
   /** The gateway's upload service (http://uploads:8090) and our token there; empty = no files to send. */
   uploadsUrl: string;
   uploadsToken: string;
+  /** With an active vault: how long the messages stay open after an unlock. */
+  vaultHours: number;
 };
 
 function int(name: string, fallback: number, min: number, max: number): number {
@@ -113,5 +115,6 @@ export function loadConfig(): Config {
     transcribeMaxSeconds: int("WA_TRANSCRIBE_MAX_SECONDS", 600, 10, 7200),
     uploadsUrl: (process.env.WA_UPLOADS_URL ?? "").trim().replace(/\/+$/, ""),
     uploadsToken: (process.env.WA_UPLOADS_TOKEN ?? "").trim(),
+    vaultHours: int("WA_VAULT_HOURS", 4, 1, 24),
   };
 }
