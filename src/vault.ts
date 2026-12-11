@@ -51,6 +51,8 @@ export type Challenge = { cid: string; holder: "phone" | "recovery"; wrap: Seale
 export type VaultKeys = { db: Buffer; auth: Buffer; media: Buffer; inbox: KeyObject };
 
 const CHALLENGE_TTL_MS = 10 * 60_000;
+/** For the request the gate sends by itself after a restart: the owner may see it hours later. */
+const LONG_CHALLENGE_TTL_MS = 12 * 3_600_000;
 const MAX_CHALLENGES = 20;
 
 export class VaultError extends Error {}
@@ -161,13 +163,13 @@ export class Vault {
    * What the key holder needs to answer: its own envelope and a key made for this one request.
    * None of it is secret. A request is good for ten minutes and for one answer.
    */
-  challenge(holder: "phone" | "recovery" = "phone", nowMs = Date.now()): Challenge {
+  challenge(holder: "phone" | "recovery" = "phone", nowMs = Date.now(), long = false): Challenge {
     for (const [id, c] of this.challenges) if (c.expires <= nowMs) this.challenges.delete(id);
     // Each one holds a private key in memory: drop the oldest instead of growing without end.
     while (this.challenges.size >= MAX_CHALLENGES) this.challenges.delete(this.challenges.keys().next().value!);
     const cid = randomBytes(16).toString("hex");
     const eph = newKeyPair();
-    this.challenges.set(cid, { eph: eph.privateKey, holder, expires: nowMs + CHALLENGE_TTL_MS });
+    this.challenges.set(cid, { eph: eph.privateKey, holder, expires: nowMs + (long ? LONG_CHALLENGE_TTL_MS : CHALLENGE_TTL_MS) });
     return { cid, holder, wrap: this.data[holder].wrap, eph: publicToX963(eph.publicKey).toString("base64") };
   }
 

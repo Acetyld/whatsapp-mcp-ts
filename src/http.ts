@@ -57,7 +57,7 @@ async function readJson(req: http.IncomingMessage): Promise<unknown> {
 /** What the gate in front of this server uses to open and close the vault (see runtime.ts). */
 export type VaultApi = {
   status(): VaultStatus;
-  challenge(holder?: "phone" | "recovery"): Challenge;
+  challenge(holder?: "phone" | "recovery", long?: boolean): Challenge;
   unlock(cid: string, reply: unknown): Promise<VaultStatus>;
   activate(cid: string, reply: unknown): Promise<VaultStatus>;
   deactivate(cid: string, reply: unknown): Promise<VaultStatus>;
@@ -76,8 +76,8 @@ async function vaultRoute(req: http.IncomingMessage, res: http.ServerResponse, p
     if (req.method === "GET" && pathname === "/vault/status") {
       send(res, 200, vault.status());
     } else if (req.method === "POST" && pathname === "/vault/challenge") {
-      const body = ((await readJson(req)) ?? {}) as { holder?: string };
-      send(res, 200, vault.challenge(body.holder === "recovery" ? "recovery" : "phone"));
+      const body = ((await readJson(req)) ?? {}) as { holder?: string; long?: boolean };
+      send(res, 200, vault.challenge(body.holder === "recovery" ? "recovery" : "phone", body.long === true));
     } else if (req.method === "POST" && pathname === "/vault/unlock") {
       const body = ((await readJson(req)) ?? {}) as { cid?: string; reply?: unknown };
       send(res, 200, { ok: true, ...(await vault.unlock(String(body.cid ?? ""), body.reply)) });

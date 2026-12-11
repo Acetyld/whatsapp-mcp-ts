@@ -194,9 +194,9 @@ export class Runtime {
     };
   }
 
-  challenge(holder: "phone" | "recovery" = "phone"): Challenge {
+  challenge(holder: "phone" | "recovery" = "phone", long = false): Challenge {
     if (!this.vault) throw new VaultError("deze server heeft geen kluis");
-    return this.vault.challenge(holder);
+    return this.vault.challenge(holder, Date.now(), long);
   }
 
   /**

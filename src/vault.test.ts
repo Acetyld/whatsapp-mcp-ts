@@ -479,3 +479,21 @@ test("the vectors the Dion app checks itself against still hold", () => {
     assert.equal(master.toString("base64"), v.master, v.name);
   }
 });
+
+test("a long question stays valid for hours, a normal one lapses after ten minutes", () => {
+  const dir = tmp();
+  const phone = newKeyPair();
+  const { vault, master } = Vault.create(dir, {
+    phonePub: publicToX963(phone.publicKey).toString("base64"),
+    recoveryPub: publicToX963(newKeyPair().publicKey).toString("base64"),
+    mode: "actief",
+  });
+  const t = 1_800_000_000_000;
+  const long = vault.challenge("phone", t, true);
+  const short = vault.challenge("phone", t);
+  const sixHours = t + 6 * 3_600_000;
+  assert.throws(() => vault.accept(short.cid, answerChallenge(phone.privateKey, INFO.wrapPhone, short), sixHours));
+  assert.ok(vault.accept(long.cid, answerChallenge(phone.privateKey, INFO.wrapPhone, long), sixHours).equals(master));
+  const late = vault.challenge("phone", t, true);
+  assert.throws(() => vault.accept(late.cid, answerChallenge(phone.privateKey, INFO.wrapPhone, late), t + 13 * 3_600_000));
+});
