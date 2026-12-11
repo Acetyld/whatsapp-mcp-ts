@@ -75,7 +75,12 @@ async function withRecoveryKey(action: "unlock" | "activate" | "deactivate"): Pr
   const key = privateFromX963(await stdinText());
   const ch = (await localCall("POST", "/vault/challenge", { holder: "recovery" })) as unknown as { cid: string; wrap: Sealed; eph: string; error?: string };
   if (!ch.cid) throw new Error(String(ch.error ?? "de server gaf geen ontgrendelvraag"));
-  const reply = answerChallenge(key, INFO.wrapRecovery, ch);
+  let reply: Sealed;
+  try {
+    reply = answerChallenge(key, INFO.wrapRecovery, ch);
+  } catch {
+    throw new Error("dit is niet de juiste herstelsleutel voor deze kluis: niets gewijzigd");
+  }
   const r = await localCall("POST", `/vault/${action}`, { cid: ch.cid, reply });
   console.log(JSON.stringify(r));
   if (r.ok === false) process.exit(1);
