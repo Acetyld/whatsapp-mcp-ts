@@ -14,9 +14,11 @@
  * are skipped. Times are read in the container's time zone (Europe/Amsterdam).
  */
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { MessageKind, ParsedMessage } from "./parse.ts";
+import type { Store } from "./store.ts";
+import { fileSeal } from "./vaultcrypto.ts";
 
 export type ExportMessage = {
   /** No text and no attachment: something the export cannot show (a contact card, a sticker). */
@@ -190,17 +192,17 @@ function arg(name: string): string | undefined {
   return i >= 0 ? process.argv[i + 1] : undefined;
 }
 
-async function main(): Promise<void> {
-  const dir = arg("dir");
-  const chat = arg("chat");
-  const namesFile = arg("names");
-  const dry = process.argv.includes("--dry");
-  const voiceMaxArg = arg("voice-max");
-  if (!dir || !chat || !namesFile) throw new Error("gebruik: --dir <map> --chat <jid> --names <names.json> [--dry]");
-  const { openDb } = await import("./db.ts");
-  const { Store } = await import("./store.ts");
-  const dataDir = process.env.DATA_DIR ?? "/data";
-  const store = new Store(openDb(dataDir));
+export type ImportArgs = { dir: string; chat: string; names: string; dry?: boolean; voiceMax?: string };
+
+/**
+ * Imports one chat export into an open store. `fileKey` seals the copied media when there is a vault.
+ * Returns the summary the command prints.
+ */
+export function runImport(store: Store, dataDir: string, fileKey: Buffer | null, a: ImportArgs): Record<string, unknown> {
+  const { dir, chat } = a;
+  const namesFile = a.names;
+  const dry = Boolean(a.dry);
+  const voiceMaxArg = a.voiceMax;
   const groupName = (store.db.prepare("SELECT name FROM chats WHERE jid = ?").get(chat) as { name?: string } | undefined)?.name;
   const msgs = parseExport(readFileSync(path.join(dir, existsSync(path.join(dir, "_chat.txt")) ? "_chat.txt" : "chat.txt"), "utf8"), groupName ?? undefined);
   const all = plan(msgs, chat, JSON.parse(readFileSync(namesFile, "utf8")) as Record<string, string>);
@@ -243,10 +245,7 @@ async function main(): Promise<void> {
     eerste: planned.length ? new Date(planned[0]!.p.ts * 1000).toLocaleString("nl-NL") : null,
     laatste: planned.length ? new Date(planned.at(-1)!.p.ts * 1000).toLocaleString("nl-NL") : null,
   };
-  if (dry) {
-    console.log(JSON.stringify({ dry: true, ...summary }));
-    return;
-  }
+  if (dry) return { dry: true, ...summary };
   const mediaDir = path.join(dataDir, "media");
   mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
   let added = 0;
@@ -262,7 +261,8 @@ async function main(): Promise<void> {
         const src = path.join(dir, x.media);
         if (!existsSync(src)) continue;
         const file = `${x.p.id}${x.p.fromMe ? "-me" : ""}${path.extname(x.media).toLowerCase()}`;
-        copyFileSync(src, path.join(mediaDir, file));
+        if (fileKey) writeFileSync(path.join(mediaDir, file), fileSeal(fileKey, readFileSync(src)), { mode: 0o600 });
+        else copyFileSync(src, path.join(mediaDir, file));
         chmodSync(path.join(mediaDir, file), 0o600);
         store.db
           .prepare(
@@ -283,8 +283,31 @@ async function main(): Promise<void> {
       }
     }
   })();
-  console.log(JSON.stringify({ ...summary, toegevoegd: added, bestanden_opgeslagen: stored }));
+  return { ...summary, toegevoegd: added, bestanden_opgeslagen: stored };
 }
+
+async function main(): Promise<void> {
+  const dir = arg("dir");
+  const chat = arg("chat");
+  const names = arg("names");
+  if (!dir || !chat || !names) throw new Error("gebruik: --dir <map> --chat <jid> --names <names.json> [--dry]");
+  const args: ImportArgs = { dir, chat, names, dry: process.argv.includes("--dry"), voiceMax: arg("voice-max") };
+  const dataDir = process.env.DATA_DIR ?? "/data";
+  const { Vault } = await import("./vault.ts");
+  if (Vault.load(dataDir)?.mode === "actief") {
+    // The database is encrypted: only the running server can open it, and only inside an open window.
+    const { localCall } = await import("./vault-cli.ts");
+    const r = await localCall("POST", "/vault/import", args);
+    if (r.ok === false) throw new Error(String(r.error));
+    console.log(JSON.stringify(r));
+    return;
+  }
+  const { openDb } = await import("./db.ts");
+  const { Store } = await import("./store.ts");
+  console.log(JSON.stringify(runImport(new Store(openDb(dataDir)), dataDir, null, args)));
+}
+
+
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((err: Error) => {

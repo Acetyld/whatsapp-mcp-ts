@@ -8,7 +8,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Approvals } from "./approvals.ts";
 import type { Config } from "./config.ts";
-import { openDb, type DB } from "./db.ts";
+import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { isPlainDbFile, openDb, rekeyFile, type DB } from "./db.ts";
+import { runImport, type ImportArgs } from "./import-chat.ts";
 import { Inbox } from "./inbox.ts";
 import type { Logger } from "./log.ts";
 import { MediaStore } from "./media.ts";
@@ -18,6 +21,7 @@ import { Store } from "./store.ts";
 import { buildServer } from "./tools.ts";
 import { Uploads } from "./uploads.ts";
 import { VaultError, wipe, type Challenge, type Vault, type VaultKeys } from "./vault.ts";
+import { fileOpen, fileSeal, isSealedFile } from "./vaultcrypto.ts";
 import type { WhatsApp } from "./wa.ts";
 
 export const LOCKED_TEXT =
@@ -76,7 +80,7 @@ export class Runtime {
   readonly state: State;
   readonly vault: Vault | null;
   readonly wa: WhatsApp;
-  readonly inbox: Inbox | null;
+  inbox: Inbox | null;
   session: Session | null = null;
   private until: number | null = null;
   private lockTimer: NodeJS.Timeout | null = null;
@@ -208,6 +212,47 @@ export class Runtime {
     return this.status();
   }
 
+  /**
+   * In an active vault nothing may be left in the clear. Encrypts what still is: at the switch from
+   * practice to active, and again after a switch that was cut short. Files already encrypted are
+   * left alone, so running it at every unlock is cheap.
+   */
+  private encryptRemains(keys: VaultKeys): { databases: number; files: number } {
+    let databases = 0;
+    let files = 0;
+    const dbFile = path.join(this.cfg.dataDir, "whatsapp.db");
+    if (!this.session && isPlainDbFile(dbFile)) {
+      rekeyFile(dbFile, null, keys.db);
+      databases++;
+    }
+    const authFile = path.join(this.cfg.dataDir, "auth.db");
+    if (!this.wa.started && isPlainDbFile(authFile)) {
+      rekeyFile(authFile, null, keys.auth);
+      databases++;
+    }
+    files += this.eachStoredFile((buf) => (isSealedFile(buf) ? null : fileSeal(keys.media, buf)));
+    return { databases, files };
+  }
+
+  /** Rewrites the stored media and outgoing files that `change` returns new content for. */
+  private eachStoredFile(change: (buf: Buffer) => Buffer | null): number {
+    let n = 0;
+    for (const dir of ["media", "outgoing"]) {
+      const full = path.join(this.cfg.dataDir, dir);
+      if (!existsSync(full)) continue;
+      for (const name of readdirSync(full)) {
+        const file = path.join(full, name);
+        if (name.endsWith(".tmp") || !statSync(file).isFile()) continue;
+        const out = change(readFileSync(file));
+        if (!out) continue;
+        writeFileSync(`${file}.tmp`, out, { mode: 0o600 });
+        renameSync(`${file}.tmp`, file);
+        n++;
+      }
+    }
+    return n;
+  }
+
   private async openWith(keys: VaultKeys): Promise<void> {
     if (this.opening) {
       wipe(keys.db, keys.auth, keys.media);
@@ -215,6 +260,8 @@ export class Runtime {
     }
     this.opening = true;
     try {
+      const done = this.encryptRemains(keys);
+      if (done.databases || done.files) this.log.info(done, "encrypted what was still in the clear");
       if (this.wa.authKey instanceof Buffer) wipe(keys.auth);
       else this.wa.authKey = keys.auth;
       if (!this.session) {
@@ -256,6 +303,95 @@ export class Runtime {
     // Only now: a crash before this line leaves the inbox whole, and reading it twice stores nothing twice.
     inbox.clear();
     if (events.length || unreadable) this.log.info({ events: events.length, unreadable, failed }, "sealed inbox read in");
+  }
+
+  private keysFrom(cid: string, reply: unknown): VaultKeys {
+    if (!this.vault) throw new VaultError("deze server heeft geen kluis");
+    const master = this.vault.accept(cid, reply);
+    try {
+      return this.vault.keys(master);
+    } finally {
+      wipe(master);
+    }
+  }
+
+  /**
+   * From practice to active: everything on disk is encrypted and the vault is opened for its first
+   * window. Needs a key holder's answer, like an unlock. Safe to cut short: the next unlock finishes it.
+   */
+  async activate(cid: string, reply: unknown): Promise<VaultStatus> {
+    if (!this.vault) throw new VaultError("deze server heeft geen kluis");
+    if (this.encrypted) throw new VaultError("de kluis is al actief");
+    const keys = this.keysFrom(cid, reply);
+    this.log.info("vault: switching from practice to active");
+    await this.wa.suspend();
+    this.closeSession();
+    this.vault.setMode("actief");
+    this.inbox = new Inbox(this.cfg.dataDir, this.vault.inboxPublic);
+    this.wa.sink = (event, arg, at) => this.inbox!.append(event, arg, at);
+    this.wa.authKey = null;
+    this.pruneTimer ??= setInterval(() => this.pruneInbox(), 6 * 3600 * 1000);
+    this.pruneTimer.unref();
+    await this.openWith(keys);
+    return this.status();
+  }
+
+  /**
+   * The way back: everything is decrypted again and the vault returns to practice mode. Needs a key
+   * holder's answer. What waits in the inbox is stored first.
+   */
+  async deactivate(cid: string, reply: unknown): Promise<VaultStatus> {
+    if (!this.vault) throw new VaultError("deze server heeft geen kluis");
+    if (!this.encrypted) throw new VaultError("de kluis is niet actief");
+    const keys = this.keysFrom(cid, reply);
+    // A second copy: openWith wipes what it was given.
+    const again = { db: Buffer.from(keys.db), auth: Buffer.from(keys.auth), media: Buffer.from(keys.media) };
+    try {
+      await this.openWith(keys);
+      this.log.info("vault: switching from active back to practice");
+      await this.wa.suspend();
+      this.closeSession();
+      if (this.lockTimer) clearTimeout(this.lockTimer);
+      this.lockTimer = null;
+      this.until = null;
+      const dbFile = path.join(this.cfg.dataDir, "whatsapp.db");
+      if (existsSync(dbFile) && !isPlainDbFile(dbFile)) rekeyFile(dbFile, again.db, null);
+      const authFile = path.join(this.cfg.dataDir, "auth.db");
+      if (existsSync(authFile) && !isPlainDbFile(authFile)) rekeyFile(authFile, again.auth, null);
+      this.eachStoredFile((buf) => (isSealedFile(buf) ? fileOpen(again.media, buf) : null));
+      this.vault.setMode("proef");
+      this.inbox = null;
+      this.wa.sink = null;
+      wipe(this.wa.authKey);
+      this.wa.authKey = undefined;
+      this.openSession(null);
+      void this.wa.start().catch((err: Error) => this.log.error({ err: err.message }, "could not start WhatsApp after decrypting"));
+      return this.status();
+    } finally {
+      wipe(again.db, again.auth, again.media);
+    }
+  }
+
+  private closeSession(): void {
+    const s = this.session;
+    this.session = null;
+    if (!s) return;
+    this.wa.detach();
+    s.media.stop();
+    for (const t of s.timers) clearInterval(t);
+    try {
+      s.db.close();
+    } catch {
+      /* closing anyway */
+    }
+    wipe(s.mediaKey);
+  }
+
+  /** A chat export, read in by the server itself: with an active vault nothing else can open the database. */
+  importChat(args: ImportArgs): Record<string, unknown> {
+    const s = this.session;
+    if (!s) throw new VaultError(LOCKED_TEXT);
+    return runImport(s.store, this.cfg.dataDir, s.mediaKey, args);
   }
 
   private arm(): void {
@@ -313,17 +449,6 @@ export class Runtime {
   close(): void {
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     if (this.lockTimer) clearTimeout(this.lockTimer);
-    const s = this.session;
-    this.session = null;
-    if (!s) return;
-    this.wa.detach();
-    s.media.stop();
-    for (const t of s.timers) clearInterval(t);
-    try {
-      s.db.close();
-    } catch {
-      /* closing anyway */
-    }
-    wipe(s.mediaKey);
+    this.closeSession();
   }
 }

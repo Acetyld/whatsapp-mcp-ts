@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { Config } from "./config.ts";
+import type { ImportArgs } from "./import-chat.ts";
 import type { Logger } from "./log.ts";
 import type { VaultStatus } from "./runtime.ts";
 import { VaultError, type Challenge } from "./vault.ts";
@@ -58,7 +59,10 @@ export type VaultApi = {
   status(): VaultStatus;
   challenge(holder?: "phone" | "recovery"): Challenge;
   unlock(cid: string, reply: unknown): Promise<VaultStatus>;
+  activate(cid: string, reply: unknown): Promise<VaultStatus>;
+  deactivate(cid: string, reply: unknown): Promise<VaultStatus>;
   lock(reason?: string): boolean;
+  importChat(args: ImportArgs): Record<string, unknown>;
 };
 
 /**
@@ -77,6 +81,14 @@ async function vaultRoute(req: http.IncomingMessage, res: http.ServerResponse, p
     } else if (req.method === "POST" && pathname === "/vault/unlock") {
       const body = ((await readJson(req)) ?? {}) as { cid?: string; reply?: unknown };
       send(res, 200, { ok: true, ...(await vault.unlock(String(body.cid ?? ""), body.reply)) });
+    } else if (req.method === "POST" && (pathname === "/vault/activate" || pathname === "/vault/deactivate")) {
+      const body = ((await readJson(req)) ?? {}) as { cid?: string; reply?: unknown };
+      const cid = String(body.cid ?? "");
+      send(res, 200, { ok: true, ...(await (pathname === "/vault/activate" ? vault.activate(cid, body.reply) : vault.deactivate(cid, body.reply))) });
+    } else if (req.method === "POST" && pathname === "/vault/import") {
+      const b = ((await readJson(req)) ?? {}) as Partial<ImportArgs>;
+      if (!b.dir || !b.chat || !b.names) throw new VaultError("dir, chat en names zijn nodig");
+      send(res, 200, vault.importChat({ dir: String(b.dir), chat: String(b.chat), names: String(b.names), dry: Boolean(b.dry), voiceMax: b.voiceMax === undefined ? undefined : String(b.voiceMax) }));
     } else if (req.method === "POST" && pathname === "/vault/lock") {
       send(res, 200, { ok: true, locked: vault.lock("asked over http"), ...vault.status() });
     } else {
@@ -88,8 +100,10 @@ async function vaultRoute(req: http.IncomingMessage, res: http.ServerResponse, p
       send(res, 400, { ok: false, error: err.message });
       return;
     }
+    const status = (err as { status?: number }).status;
     log.error({ path: pathname, err: (err as Error).message }, "vault request failed");
-    send(res, (err as { status?: number }).status ?? 500, { ok: false, error: "internal error" });
+    // An import reports what is wrong with the export (a missing file, too many voice messages).
+    send(res, status ?? 500, { ok: false, error: status || pathname === "/vault/import" ? (err as Error).message : "internal error" });
   }
 }
 

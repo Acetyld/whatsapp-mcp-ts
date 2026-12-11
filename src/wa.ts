@@ -645,6 +645,22 @@ export class WhatsApp {
     await this.start();
   }
 
+  /**
+   * Lets go of the socket and the login database, so the files can be re-encrypted. start() brings
+   * it back.
+   */
+  async suspend(): Promise<void> {
+    try {
+      await this.sock?.disconnect();
+    } catch {
+      /* already closed */
+    }
+    this.sock = null;
+    this.closeAuth?.();
+    this.closeAuth = null;
+    this.setState("gestart");
+  }
+
   ensureConnected(): WASocket {
     if (!this.sock || this.state !== "verbonden") {
       throw new Error(

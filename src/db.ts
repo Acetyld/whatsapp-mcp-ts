@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { mkdirSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readSync } from "node:fs";
 import path from "node:path";
 
 export type DB = Database.Database;
@@ -228,6 +228,19 @@ export function rekeyFile(file: string, from: Buffer | null, to: Buffer | null):
     db.pragma("journal_mode = WAL");
   } finally {
     db.close();
+  }
+}
+
+/** Whether a database file is unencrypted: a plain SQLite file starts with a fixed text. */
+export function isPlainDbFile(file: string): boolean {
+  if (!existsSync(file)) return false;
+  const fd = openSync(file, "r");
+  try {
+    const head = Buffer.alloc(16);
+    readSync(fd, head, 0, 16, 0);
+    return head.toString("latin1") === "SQLite format 3\u0000";
+  } finally {
+    closeSync(fd);
   }
 }
 

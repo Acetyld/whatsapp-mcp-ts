@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -247,7 +247,12 @@ class FakeWa extends WhatsApp {
   }
   override async start(): Promise<void> {
     if (this.authKey === null) throw new Error("no key");
+    // What the real start does first: open the login database with the key it has.
+    openAuthDb(this.cfg.dataDir, this.authKey).close();
     this.startedAt = Date.now();
+  }
+  override async suspend(): Promise<void> {
+    this.startedAt = null;
   }
 }
 
@@ -391,4 +396,72 @@ test("the window ends on its own", async () => {
   await new Promise((r) => setTimeout(r, 120));
   assert.equal(rt.status().open, false);
   rt.close();
+});
+
+test("from practice to active encrypts what is on disk, and the way back decrypts it", async () => {
+  const { rt, wa, cfg, v } = runtime("proef");
+  // A login database and a stored photo from before the vault.
+  const auth = openAuthDb(cfg.dataDir, null);
+  auth.exec("CREATE TABLE creds (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  auth.prepare("INSERT INTO creds VALUES ('c', 'loginsleutelxyzzy')").run();
+  auth.close();
+  await rt.start();
+  wa.ingest("messages.upsert", text("A1", "platbericht voor de kluis"));
+  const mediaDir = path.join(cfg.dataDir, "media");
+  mkdirSync(mediaDir, { recursive: true });
+  writeFileSync(path.join(mediaDir, "A1.jpg"), "platte fotobytes");
+  assert.ok(dirHas(cfg.dataDir, "platbericht") && dirHas(cfg.dataDir, "loginsleutelxyzzy") && dirHas(cfg.dataDir, "platte fotobytes"));
+
+  const answer = (holder: "phone" | "recovery") => {
+    const ch = rt.challenge(holder);
+    const key = holder === "phone" ? v!.phone.privateKey : v!.recovery.privateKey;
+    return [ch.cid, answerChallenge(key, holder === "phone" ? INFO.wrapPhone : INFO.wrapRecovery, ch)] as const;
+  };
+  await assert.rejects(() => rt.deactivate(...answer("recovery")), /niet actief/);
+  const s = await rt.activate(...answer("recovery"));
+  assert.deepEqual([s.vault, s.open, s.login], ["actief", true, true]);
+  assert.equal(Vault.load(cfg.dataDir)!.mode, "actief");
+  for (const plain of ["platbericht", "loginsleutelxyzzy", "platte fotobytes", "SQLite format 3"]) {
+    // state.db stays plain on purpose; it holds no content.
+    const leaked = readdirSync(cfg.dataDir, { recursive: true, withFileTypes: true })
+      .filter((e) => e.isFile() && !e.name.startsWith("state.db"))
+      .some((e) => fileHas(path.join(e.parentPath, e.name), plain));
+    assert.equal(leaked, false, `${plain} is still readable on disk`);
+  }
+  assert.equal(rt.session!.store.getMessageRow("A1")?.text, "platbericht voor de kluis");
+  await assert.rejects(() => rt.activate(...answer("phone")), /al actief/);
+
+  // Locked, a message comes in; the way back stores it and decrypts everything.
+  rt.lock();
+  wa.ingest("messages.upsert", text("A2", "tijdens de kluis"));
+  const back = await rt.deactivate(...answer("phone"));
+  assert.deepEqual([back.vault, back.open, back.until], ["proef", true, null]);
+  assert.equal(rt.session!.store.getMessageRow("A2")?.text, "tijdens de kluis");
+  assert.equal(readFileSync(path.join(mediaDir, "A1.jpg"), "utf8"), "platte fotobytes");
+  rt.close();
+  const plainAuth = openAuthDb(cfg.dataDir, null);
+  assert.equal((plainAuth.prepare("SELECT value FROM creds").get() as { value: string }).value, "loginsleutelxyzzy");
+  plainAuth.close();
+  assert.equal((openDb(cfg.dataDir, null).prepare("SELECT text FROM messages WHERE id = 'A1'").get() as { text: string }).text, "platbericht voor de kluis");
+});
+
+test("a switch to active that was cut short is finished by the next unlock", async () => {
+  const { rt, wa, cfg, v, unlock } = runtime("proef");
+  await rt.start();
+  wa.ingest("messages.upsert", text("C1", "halverwege bericht"));
+  rt.close();
+  // The mode was written, the files were not encrypted yet, and the process died.
+  v!.vault.setMode("actief");
+  const log = makeLogger("silent");
+  const state2 = State.open(cfg.dataDir);
+  const wa2 = new FakeWa(cfg, log, state2);
+  const rt2 = new Runtime({ cfg, log, state: state2, vault: Vault.load(cfg.dataDir), wa: wa2 });
+  await rt2.start();
+  assert.equal(rt2.status().open, false);
+  const ch = rt2.challenge();
+  await rt2.unlock(ch.cid, answerChallenge(v!.phone.privateKey, INFO.wrapPhone, ch));
+  assert.equal(rt2.session!.store.getMessageRow("C1")?.text, "halverwege bericht");
+  assert.equal(dirHas(cfg.dataDir, "halverwege bericht"), false);
+  rt2.close();
+  void unlock;
 });
