@@ -15,6 +15,10 @@ export type Config = {
   approvalTtlMinutes: number;
   /** versturen (one step, the client asks the user): uit, eigen (only to the linked account itself, for testing) or alle. */
   directSend: "uit" | "eigen" | "alle";
+  /** versturen_vrij: people (phone jids) the user lets the AI message without a prompt. */
+  freePeople: string[];
+  /** versturen_vrij: groups that may be messaged without a prompt while every other member is in freePeople. */
+  freeGroups: string[];
   logLevel: string;
   baileysLogLevel: string;
   /** Mark the account unavailable after connecting, so the phone keeps its notifications. */
@@ -68,6 +72,31 @@ function directSendMode(raw: string | undefined): Config["directSend"] {
   throw new Error(`WA_DIRECT_SEND must be uit, eigen or alle, not "${raw}"`);
 }
 
+/** WA_FREE_PEOPLE: phone numbers or phone jids, comma-separated. */
+export function freePeople(raw: string | undefined): string[] {
+  const out = new Set<string>();
+  for (const part of (raw ?? "").split(",")) {
+    const v = part.trim().toLowerCase();
+    if (!v) continue;
+    const digits = (v.endsWith("@s.whatsapp.net") ? v.slice(0, -"@s.whatsapp.net".length) : v).replace(/[\s\-()+]/g, "");
+    if (!/^\d{8,15}$/.test(digits)) throw new Error(`WA_FREE_PEOPLE: "${part.trim()}" is not a phone number or phone jid`);
+    out.add(`${digits}@s.whatsapp.net`);
+  }
+  return [...out];
+}
+
+/** WA_FREE_GROUPS: group jids, comma-separated. */
+export function freeGroups(raw: string | undefined): string[] {
+  const out = new Set<string>();
+  for (const part of (raw ?? "").split(",")) {
+    const v = part.trim().toLowerCase();
+    if (!v) continue;
+    if (!/^[\d-]+@g\.us$/.test(v)) throw new Error(`WA_FREE_GROUPS: "${part.trim()}" is not a group jid`);
+    out.add(v);
+  }
+  return [...out];
+}
+
 export function loadConfig(): Config {
   const token = process.env.WA_MCP_TOKEN ?? "";
   if (token.length < 32) {
@@ -98,6 +127,8 @@ export function loadConfig(): Config {
     sendMaxPerHour: int("WA_SEND_MAX_PER_HOUR", 20, 1, 500),
     approvalTtlMinutes: int("WA_APPROVAL_TTL_MINUTES", 30, 1, 240),
     directSend: directSendMode(process.env.WA_DIRECT_SEND),
+    freePeople: freePeople(process.env.WA_FREE_PEOPLE),
+    freeGroups: freeGroups(process.env.WA_FREE_GROUPS),
     logLevel: process.env.LOG_LEVEL ?? "info",
     baileysLogLevel: process.env.BAILEYS_LOG_LEVEL ?? "error",
     presenceUnavailable: bool("WA_PRESENCE_UNAVAILABLE", true),

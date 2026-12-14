@@ -24,7 +24,16 @@ const cfg = {
   directSend: "alle",
 } as Config;
 
-async function setup(opts: { connected?: boolean; failSend?: string; directSend?: Config["directSend"] } = {}) {
+async function setup(
+  opts: {
+    connected?: boolean;
+    failSend?: string;
+    directSend?: Config["directSend"];
+    freePeople?: string[];
+    freeGroups?: string[];
+    groups?: Record<string, { id: string; phoneNumber?: string }[]>;
+  } = {},
+) {
   const store = new Store(openMemoryDb());
   const queries = new Queries(store);
   const approvals = new Approvals(store, { ttlMinutes: 30, maxPerHour: 20 });
@@ -55,8 +64,9 @@ async function setup(opts: { connected?: boolean; failSend?: string; directSend?
       sent.push({ jid, text, quoted, file: { name: f.name, mime: f.mime, soort: f.soort, bytes: f.buffer.toString() } });
       return "SENT2";
     },
-    async groupMetadata() {
-      return null;
+    async groupMetadata(jid: string) {
+      const members = opts.groups?.[jid];
+      return members ? { id: jid, subject: "groep", participants: members } : null;
     },
     checkPresencePatch() {
       return true;
@@ -87,7 +97,8 @@ async function setup(opts: { connected?: boolean; failSend?: string; directSend?
       });
     }) as unknown as typeof fetch,
   });
-  const server = buildServer({ cfg: { ...cfg, directSend: opts.directSend ?? cfg.directSend }, wa, queries, approvals, media, uploads, log: makeLogger("silent") });
+  const server = buildServer({
+    cfg: { ...cfg, directSend: opts.directSend ?? cfg.directSend, freePeople: opts.freePeople ?? [], freeGroups: opts.freeGroups ?? [] }, wa, queries, approvals, media, uploads, log: makeLogger("silent") });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "1" });
   await Promise.all([server.connect(a), client.connect(b)]);
@@ -133,6 +144,7 @@ test("tools are listed with read-only hints and instructions", async () => {
     "tegoed_status",
     "versturen",
     "versturen_met_tegoed",
+    "versturen_vrij",
     "zoek_berichten",
     "zoek_contacten",
   ].sort());
@@ -462,4 +474,67 @@ test("en_daarna is capped at 10", async () => {
   store.upsertContacts([{ id: PN, name: "Jan" }]);
   const r = await call("versturen", { aan: PN, naam: "jan", tekst: "x", en_daarna: 11 });
   assert.equal(r.isError, true);
+});
+
+const SHERIN = "31611111111@s.whatsapp.net";
+const SHERIN_LID = "555555555555555@lid";
+const DUO = "31611111111-1634474791@g.us";
+
+test("versturen_vrij sends to a listed person without a prompt, text and attachment", async () => {
+  const { client, call, sent, store } = await setup({ freePeople: [SHERIN] });
+  store.upsertContacts([{ id: SHERIN, name: "Sherin" }]);
+  const { tools } = await client.listTools();
+  assert.equal(tools.find((x) => x.name === "versturen_vrij")!._meta, undefined);
+  const r = await call("versturen_vrij", { aan: SHERIN, naam: "Sherin", tekst: "staat live" });
+  assert.equal(r.isError, false);
+  assert.equal(r.json.status, "verstuurd");
+  const f = await call("versturen_vrij", { aan: "0611111111", naam: "Sherin", tekst: "factuur", upload_id: "up_factuur1", bijlage_naam: "factuur dec.pdf" });
+  assert.equal(f.json.status, "verstuurd");
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.file!.name, "factuur dec.pdf");
+});
+
+test("versturen_vrij refuses anyone not on the list, a wrong name and a wrong attachment", async () => {
+  const { call, sent, store } = await setup({ freePeople: [SHERIN] });
+  store.upsertContacts([{ id: SHERIN, name: "Sherin" }, { id: PN, name: "Jan" }]);
+  const other = await call("versturen_vrij", { aan: PN, naam: "Jan", tekst: "x" });
+  assert.equal(other.isError, true);
+  assert.match(other.text, /niet op de lijst/);
+  assert.match(other.text, /Gebruik versturen/);
+  const wrong = await call("versturen_vrij", { aan: SHERIN, naam: "Jan", tekst: "x" });
+  assert.match(wrong.text, /naam klopt niet/);
+  const file = await call("versturen_vrij", { aan: SHERIN, naam: "Sherin", tekst: "", upload_id: "up_foto0001", bijlage_naam: "ander.jpg" });
+  assert.match(file.text, /bijlage klopt niet/);
+  assert.equal(sent.length, 0);
+  const none = await setup();
+  none.store.upsertContacts([{ id: SHERIN, name: "Sherin" }]);
+  assert.equal((await none.call("versturen_vrij", { aan: SHERIN, naam: "Sherin", tekst: "x" })).isError, true);
+  assert.equal(none.sent.length, 0);
+});
+
+test("versturen_vrij to a group only while every other member is on the list", async () => {
+  const me = { id: "31600000000@s.whatsapp.net" };
+  const groups: Record<string, { id: string; phoneNumber?: string }[]> = { [DUO]: [me, { id: SHERIN_LID, phoneNumber: SHERIN }] };
+  const { call, sent, store } = await setup({ freePeople: [SHERIN], freeGroups: [DUO], groups });
+  store.upsertChat(DUO, { name: "Duo" });
+  const ok1 = await call("versturen_vrij", { aan: DUO, naam: "Duo", tekst: "hoi" });
+  assert.equal(ok1.json.status, "verstuurd");
+  groups[DUO] = [me, { id: SHERIN }, { id: PN }];
+  const stranger = await call("versturen_vrij", { aan: DUO, naam: "Duo", tekst: "x" });
+  assert.equal(stranger.isError, true);
+  assert.match(stranger.text, /zit iemand die niet vrijgegeven is/);
+  groups[DUO] = [me, { id: "777777777777777@lid" }];
+  assert.equal((await call("versturen_vrij", { aan: DUO, naam: "Duo", tekst: "x" })).isError, true);
+  delete groups[DUO];
+  assert.match((await call("versturen_vrij", { aan: DUO, naam: "Duo", tekst: "x" })).text, /niet worden gecontroleerd/);
+  assert.equal(sent.length, 1);
+});
+
+test("versturen_vrij refuses a group that is not on the list, even with only listed members", async () => {
+  const OTHER = "31622222222-1700000000@g.us";
+  const { call, sent, store } = await setup({ freePeople: [SHERIN], freeGroups: [DUO], groups: { [OTHER]: [{ id: SHERIN }] } });
+  store.upsertChat(OTHER, { name: "Ander" });
+  const r = await call("versturen_vrij", { aan: OTHER, naam: "Ander", tekst: "x" });
+  assert.match(r.text, /niet op de lijst van vrijgegeven groepen/);
+  assert.equal(sent.length, 0);
 });

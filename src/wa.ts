@@ -671,8 +671,8 @@ export class WhatsApp {
   }
 
   /** Group metadata with a cache and one fetch per group at a time. */
-  async groupMetadata(jid: string): Promise<GroupMetadata | null> {
-    const cached = this.st.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE);
+  async groupMetadata(jid: string, fresh = false): Promise<GroupMetadata | null> {
+    const cached = fresh ? null : this.st.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE);
     if (cached) return cached;
     const inFlight = this.groupFetches.get(jid);
     if (inFlight) return inFlight;
