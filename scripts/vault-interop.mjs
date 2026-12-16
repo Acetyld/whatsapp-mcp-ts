@@ -16,7 +16,7 @@ const vectors = JSON.parse(readFileSync(vectorsFile, "utf8"));
 const tmp = mkdtempSync(path.join(os.tmpdir(), "vault-interop-"));
 try {
   const bin = path.join(tmp, "check");
-  execFileSync("swiftc", ["-O", path.join(ios, "Dion/Services/VaultCrypto.swift"), path.join(ios, "Tools/VaultInterop/main.swift"), "-o", bin], { stdio: "inherit" });
+  execFileSync("swiftc", ["-O", path.join(ios, "../DionKit/Sources/Core/VaultCrypto.swift"), path.join(ios, "Tools/VaultInterop/main.swift"), "-o", bin], { stdio: "inherit" });
   const answers = JSON.parse(execFileSync(bin, [vectorsFile], { encoding: "utf8" }));
   for (const v of vectors) {
     const keys = [privateFromX963(v.replyPrivate), privateFromX963(v.ephPrivate)];

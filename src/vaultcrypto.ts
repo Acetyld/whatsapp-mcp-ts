@@ -1,6 +1,6 @@
 /**
  * The cryptography of the vault (dion-vault v1). The Dion app implements the same in Swift
- * (ios/Dion/Services/VaultCrypto.swift in the dion repo): keep the two in step, src/vault-vectors.json
+ * (DionKit/Sources/Core/VaultCrypto.swift in the dion repo): keep the two in step, src/vault-vectors.json
  * holds vectors both sides check.
  *
  * - Keys are P-256. A public key travels as its x963 form (0x04 || X || Y, 65 bytes), base64.
