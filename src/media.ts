@@ -8,19 +8,21 @@ import type { MessageRow, Store } from "./store.ts";
 import { fileOpen, fileSeal } from "./vaultcrypto.ts";
 
 /**
- * Photos and voice messages: downloaded when they arrive (the links expire), kept for a few days,
- * and voice messages are transcribed so the words end up in the message text and in search.
+ * Photos, voice messages, videos and documents: downloaded when they arrive (the links expire), kept for
+ * the media retention period, and voice messages are transcribed so the words end up in the message text
+ * and in search. A document that came in before documents were stored is downloaded when it is asked for.
  *
  * Downloading is a plain fetch from WhatsApp's media server. It sends no read receipt: blue ticks
  * only come from Baileys' readMessages, which this server never calls.
  */
 
-export type MediaKind = "image" | "voice" | "video";
+export type MediaKind = "image" | "voice" | "video" | "document";
 
 const FALLBACK: Record<MediaKind, { ext: string; mime: string }> = {
   image: { ext: "jpg", mime: "image/jpeg" },
   voice: { ext: "ogg", mime: "audio/ogg" },
   video: { ext: "mp4", mime: "video/mp4" },
+  document: { ext: "bin", mime: "application/octet-stream" },
 };
 
 export type MediaRow = {
@@ -54,14 +56,31 @@ const EXT: Record<string, string> = {
   "video/mp4": "mp4",
   "video/3gpp": "3gp",
   "video/quicktime": "mov",
+  "application/pdf": "pdf",
+  "application/msword": "doc",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.ms-excel": "xls",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.ms-powerpoint": "ppt",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "application/zip": "zip",
+  "text/plain": "txt",
+  "text/csv": "csv",
 };
 
 function baseMime(mime: string | null | undefined): string {
   return (mime ?? "").split(";")[0]!.trim().toLowerCase();
 }
 
-export function extFor(mime: string | null | undefined, kind: MediaKind): string {
-  return EXT[baseMime(mime)] ?? FALLBACK[kind].ext;
+/** The extension of a stored file: from the mime type, for a document else from its name (letters and digits only). */
+export function extFor(mime: string | null | undefined, kind: MediaKind, fileName?: string | null): string {
+  const known = EXT[baseMime(mime)];
+  if (known) return known;
+  if (kind === "document") {
+    const fromName = /\.([A-Za-z0-9]{1,8})$/.exec(fileName ?? "")?.[1]?.toLowerCase();
+    if (fromName) return fromName;
+  }
+  return FALLBACK[kind].ext;
 }
 
 /** The mime type to hand to a client: WhatsApp says "audio/ogg; codecs=opus", clients want "audio/ogg". */
@@ -77,17 +96,21 @@ function now(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-export type MediaPlan = { kind: MediaKind; mime: string | null; declaredBytes: number; seconds: number };
+export type MediaPlan = { kind: MediaKind; mime: string | null; declaredBytes: number; seconds: number; fileName?: string | null };
+
+/** What a download attempt ended in. */
+export type FetchResult = "opgeslagen" | "te_groot" | "download_mislukt" | "gestopt";
 
 /** The kind of stored file a message kind maps to: audio files are handled as voice, gifs as video. */
 export function mediaKindOf(kind: string): MediaKind | null {
   if (kind === "image") return "image";
   if (kind === "voice" || kind === "audio") return "voice";
   if (kind === "video" || kind === "gif") return "video";
+  if (kind === "document") return "document";
   return null;
 }
 
-/** Is this a photo, voice message, audio file or video we want to keep? */
+/** Is this a photo, voice message, audio file, video or document we want to keep? */
 export function mediaPlan(p: ParsedMessage, msg: WAMessage): MediaPlan | null {
   const kind = mediaKindOf(p.kind);
   if (!kind) return null;
@@ -96,6 +119,12 @@ export function mediaPlan(p: ParsedMessage, msg: WAMessage): MediaPlan | null {
     const v = content?.videoMessage ?? content?.ptvMessage;
     if (!v) return null;
     return { kind: "video", mime: v.mimetype ?? null, declaredBytes: toSeconds(v.fileLength), seconds: v.seconds ?? 0 };
+  }
+  if (kind === "document") {
+    // normalizeMessageContent has already unwrapped documentWithCaptionMessage.
+    const d = content?.documentMessage;
+    if (!d) return null;
+    return { kind: "document", mime: d.mimetype ?? null, declaredBytes: toSeconds(d.fileLength), seconds: 0, fileName: d.fileName || d.title || null };
   }
   if (p.kind === "image") {
     const m = content?.imageMessage;
@@ -217,7 +246,9 @@ export class MediaStore {
     if (!this.cfg.mediaEnabled) return;
     const plan = mediaPlan(p, msg);
     if (!plan) return;
-    this.enqueue(() => this.fetchOne(p, msg, plan, opts.transcribe ?? true));
+    this.enqueue(async () => {
+      await this.fetchOne(p, msg, plan, opts.transcribe ?? true);
+    });
   }
 
   /**
@@ -266,14 +297,15 @@ export class MediaStore {
   private limitFor(kind: MediaKind): number {
     if (kind === "image") return this.cfg.mediaImageMaxBytes;
     if (kind === "video") return this.cfg.mediaVideoMaxBytes;
+    if (kind === "document") return this.cfg.mediaDocumentMaxBytes;
     return this.cfg.mediaVoiceMaxBytes;
   }
 
-  private async fetchOne(p: ParsedMessage, msg: WAMessage, plan: MediaPlan, transcribe: boolean): Promise<void> {
+  private async fetchOne(p: ParsedMessage, msg: WAMessage, plan: MediaPlan, transcribe: boolean): Promise<FetchResult> {
     const limit = this.limitFor(plan.kind);
     if (plan.declaredBytes > limit) {
       this.log.info({ kind: plan.kind, bytes: plan.declaredBytes }, "media skipped, too large");
-      return;
+      return "te_groot";
     }
     let buf: Buffer;
     try {
@@ -281,15 +313,15 @@ export class MediaStore {
     } catch (err) {
       const e = err as { name?: string; output?: { statusCode?: number } };
       this.log.warn({ kind: plan.kind, error: e?.name ?? "Error", statusCode: e?.output?.statusCode }, "media download failed");
-      return;
+      return "download_mislukt";
     }
-    if (this.stopped) return;
+    if (this.stopped) return "gestopt";
     if (buf.length > limit) {
       this.log.info({ kind: plan.kind, bytes: buf.length }, "media skipped, too large");
-      return;
+      return "te_groot";
     }
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const file = `${safeName(p.id)}${p.fromMe ? "-me" : ""}.${extFor(plan.mime, plan.kind)}`;
+    const file = `${safeName(p.id)}${p.fromMe ? "-me" : ""}.${extFor(plan.mime, plan.kind, plan.fileName)}`;
     writeFileSync(path.join(this.dir, file), fileSeal(this.key, buf), { mode: 0o600 });
     let state: string | null = null;
     if (plan.kind === "voice") {
@@ -309,6 +341,26 @@ export class MediaStore {
       const row = this.getRow(p.id, p.fromMe ? 1 : 0);
       if (row) this.enqueueTranscription(row);
     }
+    return "opgeslagen";
+  }
+
+  /**
+   * Download the file of one stored message now, for a document that came in before documents were
+   * stored (or while the vault was locked). An expired link is asked again from the phone. Returns
+   * what happened; a file that is already stored counts as stored.
+   */
+  async fetchNow(messageId: string): Promise<FetchResult> {
+    const message = this.store.getMessageRow(messageId);
+    if (!message || message.deleted_at) return "download_mislukt";
+    if (this.getRow(message.id, message.from_me)) return "opgeslagen";
+    if (!this.cfg.mediaEnabled) return "download_mislukt";
+    const msg = this.store.getWAMessage(message.id);
+    if (!msg) return "download_mislukt";
+    const p = parseMessage(msg);
+    if (p.type !== "message") return "download_mislukt";
+    const plan = mediaPlan(p, msg);
+    if (!plan) return "download_mislukt";
+    return this.fetchOne(p, msg, plan, false);
   }
 
   getRow(id: string, fromMe: number): MediaRow | null {
@@ -468,14 +520,16 @@ export class MediaStore {
     if (message.deleted_at) throw new Error("dit bericht is voor iedereen verwijderd");
     const kind = mediaKindOf(message.kind);
     if (!kind) {
-      throw new Error(`dit bericht is geen foto, spraakbericht, audiobestand of video (soort: ${message.kind})`);
+      throw new Error(`dit bericht is geen foto, spraakbericht, audiobestand, video of document (soort: ${message.kind})`);
     }
     const row = this.getRow(message.id, message.from_me);
     if (!row) {
       throw new Error(
         kind === "voice" && message.text
           ? "het audiobestand is niet meer bewaard (ouder dan de bewaartermijn); de transcriptie staat in de tekst van het bericht"
-          : "geen bestand bewaard: het kwam binnen voordat foto's en spraakberichten werden opgeslagen, was te groot, kon niet worden gedownload of is ouder dan de bewaartermijn",
+          : kind === "document"
+            ? "geen bestand bewaard: het document was te groot, kon niet worden gedownload (ook niet via de telefoon) of is ouder dan de bewaartermijn"
+            : "geen bestand bewaard: het kwam binnen voordat foto's en spraakberichten werden opgeslagen, was te groot, kon niet worden gedownload of is ouder dan de bewaartermijn",
       );
     }
     let bytes: Buffer;

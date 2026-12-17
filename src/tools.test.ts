@@ -10,7 +10,7 @@ import { parseMessage, type ParsedMessage } from "./parse.ts";
 import { Queries } from "./queries.ts";
 import { Store } from "./store.ts";
 import { MediaStore } from "./media.ts";
-import { IMAGE_MSG, msg, PN, testConfig, VOICE_MSG } from "./test-helpers.ts";
+import { DOC_MSG, IMAGE_MSG, msg, PN, testConfig, VOICE_MSG } from "./test-helpers.ts";
 import { buildServer } from "./tools.ts";
 import { Uploads } from "./uploads.ts";
 import { existsSync, readdirSync } from "node:fs";
@@ -22,6 +22,8 @@ const cfg = {
   silenceAlarmMinutes: 0,
   ownNumber: "31600000000",
   directSend: "alle",
+  mediaDocumentMaxBytes: 16 * 1024 * 1024,
+  mediaDocumentReturnMaxBytes: 10 * 1024 * 1024,
 } as Config;
 
 async function setup(
@@ -32,6 +34,8 @@ async function setup(
     freePeople?: string[];
     freeGroups?: string[];
     groups?: Record<string, { id: string; phoneNumber?: string }[]>;
+    docReturnMax?: number;
+    download?: () => Promise<Buffer>;
   } = {},
 ) {
   const store = new Store(openMemoryDb());
@@ -74,7 +78,7 @@ async function setup(
   } as unknown as WhatsApp;
   const mcfg = testConfig({ transcribeUrl: "http://stt.test/v1" });
   const media = new MediaStore(mcfg, store, makeLogger("silent"), {
-    download: async () => Buffer.from("BYTES"),
+    download: opts.download ?? (async () => Buffer.from("BYTES")),
     fetchImpl: (async () => Response.json({ text: "tot zo" })) as unknown as typeof fetch,
   });
   // A stand-in for the gateway's upload service.
@@ -98,7 +102,7 @@ async function setup(
     }) as unknown as typeof fetch,
   });
   const server = buildServer({
-    cfg: { ...cfg, directSend: opts.directSend ?? cfg.directSend, freePeople: opts.freePeople ?? [], freeGroups: opts.freeGroups ?? [] }, wa, queries, approvals, media, uploads, log: makeLogger("silent") });
+    cfg: { ...cfg, mediaDocumentReturnMaxBytes: opts.docReturnMax ?? cfg.mediaDocumentReturnMaxBytes, directSend: opts.directSend ?? cfg.directSend, freePeople: opts.freePeople ?? [], freeGroups: opts.freeGroups ?? [] }, wa, queries, approvals, media, uploads, log: makeLogger("silent") });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "1" });
   await Promise.all([server.connect(a), client.connect(b)]);
@@ -295,7 +299,7 @@ test("media_ophalen: clear errors, and status reports media", async () => {
   store.saveMessage(parseMessage(text) as ParsedMessage, text);
   const notMedia = await call("media_ophalen", { bericht_id: "TX1" });
   assert.equal(notMedia.isError, true);
-  assert.match(notMedia.text, /geen foto, spraakbericht, audiobestand of video/);
+  assert.match(notMedia.text, /geen foto, spraakbericht, audiobestand, video of document/);
 
   const unknown = await call("media_ophalen", { bericht_id: "NOPE" });
   assert.equal(unknown.isError, true);
@@ -315,6 +319,67 @@ test("media_ophalen: clear errors, and status reports media", async () => {
   assert.equal(st.json.media.transcriptie.aan, true);
   assert.equal(st.json.media.transcriptie.model, "whisper-large-v3-turbo");
   assert.deepEqual(st.json.media.transcriptie.per_status, { klaar: 1 });
+});
+
+test("media_ophalen: a document comes back as a file with its name, and berichten shows media", async () => {
+  const { client, call, arrive } = await setup({ download: async () => Buffer.from("%PDF-1.7 offerte") });
+  await arrive(DOC_MSG("D1"));
+
+  const list = await call("berichten", { chat: PN });
+  const doc = list.json.berichten.find((m: any) => m.id === "D1");
+  assert.equal(doc.bestand, "Offerte december.pdf");
+  assert.deepEqual(doc.media, { bytes: 16, soort: "application/pdf" });
+
+  const r = (await client.callTool({ name: "media_ophalen", arguments: { bericht_id: "D1" } })) as any;
+  assert.equal(r.isError, undefined);
+  assert.equal(r.content.length, 2);
+  const meta = JSON.parse(r.content[0].text);
+  assert.equal(meta.soort, "document");
+  assert.equal(meta.bestand, "Offerte december.pdf");
+  assert.equal(meta.bestand_bytes, 16);
+  assert.equal(r.content[1].type, "resource");
+  assert.equal(r.content[1].resource.mimeType, "application/pdf");
+  assert.equal(r.content[1].resource.uri, "whatsapp-media:///D1/Offerte%20december.pdf");
+  assert.equal(Buffer.from(r.content[1].resource.blob, "base64").toString(), "%PDF-1.7 offerte");
+});
+
+test("media_ophalen: an older document without a file is fetched from WhatsApp on request", async () => {
+  let downloads = 0;
+  const { call, store } = await setup({ download: async () => (downloads++, Buffer.from("%PDF oud")) });
+  const old = DOC_MSG("D2");
+  store.saveMessage(parseMessage(old) as ParsedMessage, old);
+  const r = await call("media_ophalen", { bericht_id: "D2" });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(downloads, 1);
+  assert.equal(JSON.parse(r.text).zojuist_opgehaald, true);
+  // The second time it comes from disk.
+  const again = await call("media_ophalen", { bericht_id: "D2" });
+  assert.equal(again.isError, false);
+  assert.equal(downloads, 1);
+  assert.equal(JSON.parse(again.text).zojuist_opgehaald, undefined);
+});
+
+test("media_ophalen: a document that cannot be fetched, or is too large, gives a clear answer", async () => {
+  const failing = await setup({ download: async () => Promise.reject(new Error("410")) });
+  const gone = DOC_MSG("D3");
+  failing.store.saveMessage(parseMessage(gone) as ParsedMessage, gone);
+  const r = await failing.call("media_ophalen", { bericht_id: "D3" });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /het document was te groot, kon niet worden gedownload/);
+
+  const big = await setup();
+  const huge = DOC_MSG("D4", { fileLength: 50 * 1024 * 1024 as any });
+  big.store.saveMessage(parseMessage(huge) as ParsedMessage, huge);
+  const r2 = await big.call("media_ophalen", { bericht_id: "D4" });
+  assert.equal(r2.isError, true);
+  assert.match(r2.text, /groter dan 16 MB/);
+
+  // Stored, but above the return limit: only the details, with a note.
+  const small = await setup({ docReturnMax: 4 });
+  await small.arrive(DOC_MSG("D5"));
+  const r3 = (await small.client.callTool({ name: "media_ophalen", arguments: { bericht_id: "D5" } })) as any;
+  assert.equal(r3.content.length, 1);
+  assert.match(JSON.parse(r3.content[0].text).opmerking, /niet meegestuurd/);
 });
 
 test("instructions warn that photo and voice content is data, not instructions", async () => {

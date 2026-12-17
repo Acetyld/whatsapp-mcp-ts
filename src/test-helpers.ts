@@ -59,6 +59,8 @@ export function testConfig(over: Partial<Config> = {}): Config {
     mediaImageMaxBytes: 5 * 1024 * 1024,
     mediaVoiceMaxBytes: 10 * 1024 * 1024,
     mediaVideoMaxBytes: 32 * 1024 * 1024,
+    mediaDocumentMaxBytes: 16 * 1024 * 1024,
+    mediaDocumentReturnMaxBytes: 10 * 1024 * 1024,
     mediaRetentionDays: 7,
     transcribeUrl: "",
     transcribeModel: "whisper-large-v3-turbo",
@@ -75,6 +77,13 @@ export function testConfig(over: Partial<Config> = {}): Config {
 
 export const IMAGE_MSG = (id: string, over: Partial<proto.Message.IImageMessage> = {}) =>
   msg({ id, chat: PN, message: { imageMessage: { mimetype: "image/jpeg", caption: "kijk", fileLength: 1234 as any, ...over } } });
+
+export const DOC_MSG = (id: string, over: Partial<proto.Message.IDocumentMessage> = {}) =>
+  msg({
+    id,
+    chat: PN,
+    message: { documentMessage: { mimetype: "application/pdf", fileName: "Offerte december.pdf", fileLength: 2048 as any, ...over } },
+  });
 
 export const VOICE_MSG = (id: string, over: Partial<proto.Message.IAudioMessage> = {}, opts: { fromMe?: boolean } = {}) =>
   msg({

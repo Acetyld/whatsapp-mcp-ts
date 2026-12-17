@@ -31,6 +31,10 @@ export type Config = {
   mediaVoiceMaxBytes: number;
   /** Videos are stored (not transcribed, not shown): larger ones are skipped. */
   mediaVideoMaxBytes: number;
+  /** Documents (pdf, Word, ...) larger than this are not stored. */
+  mediaDocumentMaxBytes: number;
+  /** media_ophalen returns a stored document up to this size as a file; above it only its details. */
+  mediaDocumentReturnMaxBytes: number;
   /** Downloaded files are deleted after this many days; the transcription stays with the message. */
   mediaRetentionDays: number;
   /** OpenAI-compatible speech-to-text endpoint (base URL such as http://whisper:8000/v1). Empty = no transcription. */
@@ -137,6 +141,8 @@ export function loadConfig(): Config {
     mediaImageMaxBytes: int("WA_MEDIA_IMAGE_MAX_MB", 5, 1, 50) * 1024 * 1024,
     mediaVoiceMaxBytes: int("WA_MEDIA_VOICE_MAX_MB", 10, 1, 50) * 1024 * 1024,
     mediaVideoMaxBytes: int("WA_MEDIA_VIDEO_MAX_MB", 32, 1, 100) * 1024 * 1024,
+    mediaDocumentMaxBytes: int("WA_MEDIA_DOCUMENT_MAX_MB", 16, 1, 100) * 1024 * 1024,
+    mediaDocumentReturnMaxBytes: int("WA_MEDIA_DOCUMENT_RETURN_MAX_MB", 10, 1, 50) * 1024 * 1024,
     mediaRetentionDays: int("WA_MEDIA_RETENTION_DAYS", 7, 1, 365),
     transcribeUrl,
     transcribeModel: process.env.WA_TRANSCRIBE_MODEL?.trim() || "whisper-large-v3-turbo",

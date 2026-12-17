@@ -60,7 +60,7 @@ export type MessageOut = {
   soort: string;
   tekst: string | null;
   bestand?: string;
-  /** A photo or voice message that is stored: fetch it with media_ophalen. */
+  /** A photo, voice message, video or document that is stored: fetch it with media_ophalen. */
   media?: { bytes: number; soort: string; transcriptie?: string };
   /** The text of this voice message is a machine transcription and can contain mistakes. */
   getranscribeerd?: boolean;
