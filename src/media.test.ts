@@ -9,7 +9,7 @@ import { cleanMime, extFor, MediaStore, transcribeEndpoint } from "./media.ts";
 import { parseMessage, type ParsedMessage } from "./parse.ts";
 import { Queries } from "./queries.ts";
 import { Store } from "./store.ts";
-import { IMAGE_MSG, testConfig, VOICE_MSG } from "./test-helpers.ts";
+import { DOC_MSG, IMAGE_MSG, testConfig, VOICE_MSG } from "./test-helpers.ts";
 
 type Call = { url: string; headers: Record<string, string>; form: FormData };
 
@@ -248,7 +248,7 @@ test("read() refuses what is not a photo or voice message", async () => {
   const { msg, PN } = await import("./test-helpers.ts");
   const m = msg({ id: "TXT1", chat: PN, message: { conversation: "hoi" } });
   store.saveMessage(parseMessage(m) as ParsedMessage, m);
-  assert.throws(() => media.read("TXT1"), /geen foto, spraakbericht, audiobestand of video/);
+  assert.throws(() => media.read("TXT1"), /geen foto, spraakbericht, audiobestand, video of document/);
   assert.throws(() => media.read("NOPE"), /niet gevonden/);
 });
 
@@ -344,6 +344,56 @@ test("a video is stored but not transcribed, and media_ophalen gives no media fo
   assert.equal(read.kind, "video");
   assert.equal(read.row.tr_state, null);
   assert.equal(read.row.file.endsWith(".mp4"), true);
+});
+
+test("a document is stored on arrival with an extension from its type or name, and not transcribed", async () => {
+  const { media, arrive, calls } = setup({ transcribeUrl: "http://stt.test/v1" });
+  await arrive(DOC_MSG("DOC1"));
+  const r = media.read("DOC1");
+  assert.equal(r.kind, "document");
+  assert.equal(r.row.tr_state, null);
+  assert.equal(r.row.file, "DOC1.pdf");
+  assert.equal(calls.length, 0);
+  await arrive(DOC_MSG("DOC2", { mimetype: "application/octet-stream", fileName: "notulen.ODT" }));
+  assert.equal(media.getRow("DOC2", 0)!.file, "DOC2.odt");
+  await arrive(DOC_MSG("DOC3", { mimetype: null, fileName: "zonder extensie" }));
+  assert.equal(media.getRow("DOC3", 0)!.file, "DOC3.bin");
+  await arrive(DOC_MSG("DOC4", { mimetype: "application/x-foo", fileName: "../../etc/passwd.$h" }));
+  assert.equal(media.getRow("DOC4", 0)!.file, "DOC4.bin");
+});
+
+test("a document with a caption (wrapped) is stored too", async () => {
+  const { media, arrive } = setup();
+  const { msg, PN } = await import("./test-helpers.ts");
+  await arrive(
+    msg({
+      id: "DOCW",
+      chat: PN,
+      message: { documentWithCaptionMessage: { message: { documentMessage: { mimetype: "application/pdf", fileName: "a.pdf", caption: "zie bijlage" } } } },
+    }),
+  );
+  assert.equal(media.read("DOCW").kind, "document");
+});
+
+test("a document over the limit is skipped; fetchNow reports it", async () => {
+  const { media, arrive, store } = setup({ mediaDocumentMaxBytes: 1000 });
+  await arrive(DOC_MSG("DOCB", { fileLength: 5000 as any }));
+  assert.equal(media.getRow("DOCB", 0), null);
+  assert.equal(await media.fetchNow("DOCB"), "te_groot");
+  assert.ok(store.getMessageRow("DOCB"));
+});
+
+test("backfill leaves documents alone (they are fetched on request)", async () => {
+  let downloads = 0;
+  const { media, store } = setup({}, { download: async () => (downloads++, Buffer.from("x")) });
+  const m = DOC_MSG("DOCOLD");
+  m.messageTimestamp = Math.floor(Date.now() / 1000) - 3600;
+  store.saveMessage(parseMessage(m) as ParsedMessage, m);
+  assert.equal(media.backfill(), 0);
+  assert.equal(await media.fetchNow("DOCOLD"), "opgeslagen");
+  assert.equal(downloads, 1);
+  assert.equal(await media.fetchNow("DOCOLD"), "opgeslagen");
+  assert.equal(downloads, 1);
 });
 
 test("a video over the limit is skipped", async () => {
