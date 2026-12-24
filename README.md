@@ -47,7 +47,7 @@ is sent or deleted and it can be undone.
 
 - **Nothing disappears unread.** `laatste_bericht_id` must be the newest message of the chat. If a newer one
   came in, nothing changes and the answer says so. The same holds for a missed call or a message this server
-  could not decrypt (until the owner writes something later in that chat), for ten minutes after a message
+  could not decrypt (until the owner writes something later in that chat on his own device), for ten minutes after a message
   that was delivered late with an earlier time, and while the server is still catching up after a reconnect.
   The check runs again after each of the two changes: if something came in meanwhile, they are put back.
   Both carry the time and id of the last message, so the phone knows how far they reach.

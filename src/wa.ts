@@ -550,6 +550,7 @@ export class WhatsApp {
     for (const msg of messages) {
       try {
         const p = parseMessage(msg);
+        this.trackUnreadable(msg);
         switch (p.type) {
           case "message":
             if (this.st.saveMessage(p, msg)) {
@@ -576,11 +577,6 @@ export class WhatsApp {
             this.st.applyReaction(p.targetId, p.reactorJid, p.emoji, p.ts);
             break;
           case "ignore":
-            if (msg.key?.remoteJid && msg.key.id && isUnreadable(msg)) {
-              // Under the phone number when WhatsApp sent it along, like a stored message.
-              const chat = this.st.canonical(msg.key.remoteJid, isJidGroup(msg.key.remoteJid) ? null : msg.key.remoteJidAlt);
-              if (chat) this.st.noteUnreadable(chat, msg.key.id, toSeconds(msg.messageTimestamp) || Math.floor(Date.now() / 1000));
-            }
             break;
         }
       } catch (err) {
@@ -588,6 +584,17 @@ export class WhatsApp {
       }
     }
     if (stored) this.log.info({ type, stored, received: messages.length }, "messages stored");
+  }
+
+  /** Remembers what came in but cannot be shown, and forgets it once it is delivered readable. */
+  private trackUnreadable(msg: WAMessage): void {
+    const { remoteJid, remoteJidAlt, id } = msg.key ?? {};
+    if (!remoteJid || !id || msg.key.fromMe) return;
+    // Under the phone number when WhatsApp sent it along, like a stored message.
+    const chat = this.st.canonical(remoteJid, isJidGroup(remoteJid) ? null : remoteJidAlt);
+    if (!chat) return;
+    if (isUnreadable(msg)) this.st.noteUnreadable(chat, id, toSeconds(msg.messageTimestamp) || Math.floor(Date.now() / 1000));
+    else if (msg.message) this.st.clearUnreadable(chat, id);
   }
 
   private onMessageUpdates(updates: BaileysEventMap["messages.update"], at: number): void {
@@ -806,7 +813,9 @@ export class WhatsApp {
       }
     } catch (err) {
       const why = (err as Error).message;
-      out.stopped = out.stopped ? `${out.stopped}; terugzetten lukte niet (${why})` : `niet bevestigd door WhatsApp (${why})`;
+      if (out.stopped) out.stopped += `; terugzetten lukte niet (${why})`;
+      else if (out.read && out.archive) out.stopped = `gedaan, maar niet meer te controleren of er intussen iets binnenkwam (${why})`;
+      else out.stopped = `niet bevestigd door WhatsApp (${why})`;
     }
     this.log.info({ undo, read: out.read, archive: out.archive, stopped: out.stopped !== null }, "chat handled");
     return out;

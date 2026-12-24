@@ -349,15 +349,29 @@ export class Store {
     this.setMeta(key, JSON.stringify([...list, { id, ts }].slice(-50)));
   }
 
+  /** Delivered readable after all, as a message or as something else (a reaction, an edit). */
+  clearUnreadable(jid: string, id: string): void {
+    for (const j of this.aliases(jid)) {
+      const key = `onleesbaar:${j}`;
+      const list = JSON.parse(this.getMeta(key) ?? "[]") as { id: string; ts: number }[];
+      if (list.some((x) => x.id === id)) this.setMeta(key, JSON.stringify(list.filter((x) => x.id !== id)));
+    }
+  }
+
   /**
-   * Whether something is waiting in this chat that cannot be shown. No longer once it was delivered
-   * readable after all, or once the owner wrote something later: then he has seen the chat.
+   * Whether something is waiting in this chat that cannot be shown. No longer once the owner wrote
+   * something later on his own device: then he has seen the chat. What this server sent does not count.
    */
   hasUnreadable(jid: string): boolean {
-    const own = this.db.prepare("SELECT max(ts) AS ts FROM messages WHERE chat_jid = ? AND from_me = 1").get(jid) as { ts: number | null };
+    const own = this.db
+      .prepare(
+        `SELECT max(ts) AS ts FROM messages WHERE chat_jid = ? AND from_me = 1
+         AND id NOT IN (SELECT sent_id FROM proposals WHERE sent_id IS NOT NULL)`,
+      )
+      .get(jid) as { ts: number | null };
     return this.aliases(jid)
       .flatMap((j) => JSON.parse(this.getMeta(`onleesbaar:${j}`) ?? "[]") as { id: string; ts: number }[])
-      .some((x) => x.ts > (own.ts ?? 0) && !this.getMessageRow(x.id));
+      .some((x) => x.ts > (own.ts ?? 0));
   }
 
   isArchived(jid: string): boolean {

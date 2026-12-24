@@ -352,7 +352,7 @@ export function buildServer(deps: Deps): McpServer {
           [undo ? "uit_archief_gehaald" : "gearchiveerd"]: done.archive,
         };
         if (done.stopped !== null) {
-          const half = done.read || done.archive;
+          const half = done.read !== done.archive;
           return { ...ok({ ...out, melding: `${done.stopped}.${half ? " Dit is maar half uitgevoerd." : ""}` }), isError: true };
         }
         return ok({ ...out, nieuw_bericht_haalt_uit_archief: undo ? undefined : wa.newMessageUnarchives });

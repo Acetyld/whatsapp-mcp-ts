@@ -138,7 +138,7 @@ test("putting it back fails: the answer says what is left", async () => {
   s.arrive(hi("D1"));
   const r = await s.call({ chat: PN, laatste_bericht_id: "D1" });
   assert.deepEqual([r.json.gelukt, r.json.op_gelezen_gezet, r.json.gearchiveerd], [false, true, true]);
-  assert.match(r.json.melding, /nieuwer bericht.*terugzetten lukte niet.*half uitgevoerd/);
+  assert.match(r.json.melding, /nieuwer bericht.*terugzetten lukte niet/);
 });
 
 test("a missed call or an unreadable message keeps the chat where it is, also under a later message", async () => {
@@ -156,6 +156,37 @@ test("a missed call or an unreadable message keeps the chat where it is, also un
     const r = await call({ chat: PN, laatste_bericht_id: "E4" });
     assert.equal(r.isError, false, r.text);
   }
+});
+
+test("an unreadable message that turns out to be a reaction no longer counts", async () => {
+  const { call, arrive } = await setup();
+  const failed = msg({ id: "Q2", chat: PN, ts: T + 30, message: null });
+  failed.messageStubType = WAMessageStubType.CIPHERTEXT;
+  arrive(hi("Q1"), failed);
+  assert.match((await call({ chat: PN, laatste_bericht_id: "Q1" })).text, /niet kan tonen/);
+  arrive(msg({ id: "Q2", chat: PN, ts: T + 30, message: { reactionMessage: { key: { id: "Q1", remoteJid: PN, fromMe: false }, text: "👍" } } }));
+  assert.equal((await call({ chat: PN, laatste_bericht_id: "Q1" })).isError, false);
+});
+
+test("an answer this server sent does not mean the owner saw the missed call", async () => {
+  const { store, call, arrive } = await setup();
+  const missed = msg({ id: "R2", chat: PN, ts: T + 30, message: null });
+  missed.messageStubType = WAMessageStubType.CALL_MISSED_VOICE;
+  arrive(hi("R1"), missed, hi("R3", T + 60, { fromMe: true }));
+  store.db
+    .prepare("INSERT INTO proposals(id, chat_jid, text, created_at, expires_at, status, sent_id) VALUES ('p1', ?, 'hoi', ?, ?, 'verstuurd', 'R3')")
+    .run(PN, T, T);
+  assert.match((await call({ chat: PN, laatste_bericht_id: "R3" })).text, /niet kan tonen/);
+  arrive(hi("R4", T + 90, { fromMe: true }));
+  assert.equal((await call({ chat: PN, laatste_bericht_id: "R4" })).isError, false);
+});
+
+test("the vault locks right after both changes: the answer says they went through", async () => {
+  const s = await setup({ onModify: (_c, n) => n === 2 && s.wa.detach() });
+  s.arrive(hi("S1"));
+  const r = await s.call({ chat: PN, laatste_bericht_id: "S1" });
+  assert.deepEqual([r.json.gelukt, r.json.op_gelezen_gezet, r.json.gearchiveerd], [false, true, true]);
+  assert.match(r.json.melding, /gedaan, maar niet meer te controleren/);
 });
 
 test("a message delivered late, with an earlier time, counts as not read yet", async (t) => {
