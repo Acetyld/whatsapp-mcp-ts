@@ -46,20 +46,21 @@ Changing a chat: `chat_afhandelen`. Pairing: `koppelen`. Sending: `stuur_bericht
 is sent or deleted and it can be undone.
 
 - **Nothing disappears unread.** `laatste_bericht_id` must be the newest message of the chat. If a newer one
-  came in, or something this server cannot show (a missed call, a message it could not decrypt), nothing
-  changes and the answer says so. The same while the server is still catching up after a reconnect. The
-  check runs again between the two changes, and both carry the time and id of that last message, so the
-  phone knows how far they reach.
+  came in, nothing changes and the answer says so. The same holds for a missed call or a message this server
+  could not decrypt (until the owner writes something later in that chat), for ten minutes after a message
+  that was delivered late with an earlier time, and while the server is still catching up after a reconnect.
+  The check runs again after each of the two changes: if something came in meanwhile, they are put back.
+  Both carry the time and id of the last message, so the phone knows how far they reach.
 - **No blue ticks.** Both are app-state changes (`markChatAsRead` and `archive`, collection `regular_low`)
   that WhatsApp syncs between the owner's own devices. Blue ticks come from read receipts (`readMessages`),
   which this server never sends. `src/media.test.ts` allows this one `chatModify` call and no other.
 - **LID.** The phone files a person's chat under the LID once it has one and ignores an archive change under
   the phone number (tulir/whatsmeow#1301), so the change uses the LID when it is known.
-- **Success means WhatsApp accepted it.** The phone sends no confirmation back.
+- **Success means WhatsApp accepted it.** The phone sends no confirmation back. After a timeout the change may still have gone through; repeating it is safe.
 - **New messages in an archived chat** are stored as always. `chats` lists the chat only with
   `gearchiveerd: true`, unless "Keep chats archived" is off on the phone: then WhatsApp takes the chat out
   of the archive (`nieuw_bericht_haalt_uit_archief` in the answer).
-- **Limits.** An edit of a message that was already read does not count as a newer message. A few messages
+- **Limits.** A reaction, or an edit of a message that was already read, does not count as a newer message. A few messages
   never reach a linked device at all (such as view-once), so the server cannot see those.
 
 ## Photos and voice messages

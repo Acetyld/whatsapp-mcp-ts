@@ -341,15 +341,23 @@ export class Store {
     );
   }
 
-  /** Something came in that cannot be shown (a missed call, a message that could not be decrypted): remember when. */
-  noteUnreadable(jidRaw: string, ts: number): void {
-    const jid = this.canonical(jidRaw);
-    if (jid && ts > this.unreadableAt(jid)) this.setMeta(`onleesbaar:${jid}`, String(ts));
+  /** Something came in that cannot be shown (a missed call, a message that could not be decrypted): remember it. */
+  noteUnreadable(jid: string, id: string, ts: number): void {
+    const key = `onleesbaar:${jid}`;
+    const list = JSON.parse(this.getMeta(key) ?? "[]") as { id: string; ts: number }[];
+    if (list.some((x) => x.id === id)) return;
+    this.setMeta(key, JSON.stringify([...list, { id, ts }].slice(-50)));
   }
 
-  /** When the last thing came in that cannot be shown, 0 when there is none. */
-  unreadableAt(jid: string): number {
-    return Math.max(0, ...this.aliases(jid).map((j) => Number(this.getMeta(`onleesbaar:${j}`) ?? 0)));
+  /**
+   * Whether something is waiting in this chat that cannot be shown. No longer once it was delivered
+   * readable after all, or once the owner wrote something later: then he has seen the chat.
+   */
+  hasUnreadable(jid: string): boolean {
+    const own = this.db.prepare("SELECT max(ts) AS ts FROM messages WHERE chat_jid = ? AND from_me = 1").get(jid) as { ts: number | null };
+    return this.aliases(jid)
+      .flatMap((j) => JSON.parse(this.getMeta(`onleesbaar:${j}`) ?? "[]") as { id: string; ts: number }[])
+      .some((x) => x.ts > (own.ts ?? 0) && !this.getMessageRow(x.id));
   }
 
   isArchived(jid: string): boolean {

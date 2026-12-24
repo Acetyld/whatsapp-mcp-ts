@@ -48,7 +48,7 @@ async function setup(opts: { unarchiveChats?: boolean; onModify?: (call: Call, n
     },
   }) as unknown as WASocket;
   wa.state = "verbonden";
-  wa.caughtUp = true;
+  wa.caughtUpAt = Date.now() - 60_000;
   const queries = new Queries(store);
   const server = buildServer({
     cfg,
@@ -110,32 +110,84 @@ test("a message Baileys still holds back counts as newer", async () => {
   assert.equal(calls.length, 0);
 });
 
-test("a message that arrives between the two changes stops the archiving", async () => {
-  const s = await setup({ onModify: (_c, n) => n === 1 && s.held.push(hi("D2", T + 9)) });
-  s.arrive(hi("D1"));
-  const r = await s.call({ chat: PN, laatste_bericht_id: "D1" });
-  assert.equal(r.isError, true);
-  assert.equal(r.json.gelukt, false);
-  assert.equal(r.json.op_gelezen_gezet, true);
-  assert.equal(r.json.gearchiveerd, false);
-  assert.match(r.json.melding, /nieuwer bericht.*half uitgevoerd/);
-  assert.equal(s.calls.length, 1);
-  assert.equal(s.store.isArchived(PN), false);
+const steps = (calls: Call[]) => calls.map((c) => ("archive" in c.mod ? ["archive", c.mod.archive] : ["markRead", (c.mod as { markRead: boolean }).markRead]));
+
+test("a message that arrives during one of the two changes: what was done is put back", async () => {
+  for (const during of [1, 2]) {
+    const s = await setup({ onModify: (_c, n) => n === during && s.held.push(hi("D2", T + 9)) });
+    s.arrive(hi("D1"));
+    const r = await s.call({ chat: PN, laatste_bericht_id: "D1" });
+    assert.equal(r.isError, true);
+    assert.deepEqual([r.json.gelukt, r.json.op_gelezen_gezet, r.json.gearchiveerd], [false, false, false]);
+    assert.match(r.json.melding, /nieuwer bericht.*teruggezet/);
+    assert.equal(s.store.isArchived(PN), false);
+    assert.deepEqual(
+      steps(s.calls),
+      during === 1 ? [["markRead", true], ["markRead", false]] : [["markRead", true], ["archive", true], ["archive", false], ["markRead", false]],
+    );
+  }
 });
 
-test("a missed call or an unreadable message after the last one: nothing changes", async () => {
+test("putting it back fails: the answer says what is left", async () => {
+  const s = await setup({
+    onModify: (_c, n) => {
+      if (n === 2) s.held.push(hi("D2", T + 9));
+      if (n === 3) throw new Error("Timed Out");
+    },
+  });
+  s.arrive(hi("D1"));
+  const r = await s.call({ chat: PN, laatste_bericht_id: "D1" });
+  assert.deepEqual([r.json.gelukt, r.json.op_gelezen_gezet, r.json.gearchiveerd], [false, true, true]);
+  assert.match(r.json.melding, /nieuwer bericht.*terugzetten lukte niet.*half uitgevoerd/);
+});
+
+test("a missed call or an unreadable message keeps the chat where it is, also under a later message", async () => {
   for (const stub of [WAMessageStubType.CALL_MISSED_VOICE, WAMessageStubType.CIPHERTEXT]) {
     const { calls, call, arrive } = await setup();
     const unread = msg({ id: "E2", chat: PN, ts: T + 30, message: null });
     unread.messageStubType = stub;
     arrive(hi("E1"), unread);
-    const r = await call({ chat: PN, laatste_bericht_id: "E1" });
-    assert.match(r.text, /niet kan tonen.*niets gewijzigd/);
+    assert.match((await call({ chat: PN, laatste_bericht_id: "E1" })).text, /niet kan tonen.*niets gewijzigd/);
+    arrive(hi("E3", T + 60));
+    assert.match((await call({ chat: PN, laatste_bericht_id: "E3" })).text, /niet kan tonen/);
     assert.equal(calls.length, 0);
-    // The sender's phone sent it again and now it can be read: that message is the last one.
-    arrive(hi("E2", T + 30));
-    assert.equal((await call({ chat: PN, laatste_bericht_id: "E2" })).isError, false);
+    // The owner answered: he has seen the chat.
+    arrive(hi("E4", T + 90, { fromMe: true }));
+    const r = await call({ chat: PN, laatste_bericht_id: "E4" });
+    assert.equal(r.isError, false, r.text);
   }
+});
+
+test("a message delivered late, with an earlier time, counts as not read yet", async (t) => {
+  const { calls, call, arrive } = await setup();
+  const failed = msg({ id: "N1", chat: PN, ts: T + 30, message: null });
+  failed.messageStubType = WAMessageStubType.CIPHERTEXT;
+  arrive(failed, hi("N2", T + 60));
+  // The sender's phone sent it again: readable now, above N2 in the chat.
+  arrive(hi("N1", T + 30));
+  assert.match((await call({ chat: PN, laatste_bericht_id: "N2" })).text, /eerder tijdstip.*niets gewijzigd/);
+  assert.equal(calls.length, 0);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 11 * 60_000 });
+  assert.equal((await call({ chat: PN, laatste_bericht_id: "N2" })).isError, false);
+});
+
+test("messages still coming in from the backlog after connecting hold it up", async (t) => {
+  const { wa, calls, call } = await setup();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  wa.onMessages([hi("O1")], "append");
+  assert.match((await call({ chat: PN, laatste_bericht_id: "O1" })).text, /haalt nog berichten op/);
+  assert.equal(calls.length, 0);
+  t.mock.timers.tick(16_000);
+  assert.equal((await call({ chat: PN, laatste_bericht_id: "O1" })).isError, false);
+});
+
+test("the vault locks during a change: the answer still says what was done", async () => {
+  const s = await setup({ onModify: (_c, n) => n === 1 && s.wa.detach() });
+  s.arrive(hi("P1"));
+  const r = await s.call({ chat: PN, laatste_bericht_id: "P1" });
+  assert.equal(r.isError, true);
+  assert.deepEqual([r.json.op_gelezen_gezet, r.json.gearchiveerd], [true, false]);
+  assert.match(r.json.melding, /kluis is vergrendeld.*half uitgevoerd/);
 });
 
 test("an unknown chat, an unknown message and a message from another chat change nothing", async () => {
@@ -161,10 +213,7 @@ test("undo takes the chat out of the archive and marks it unread, also with a ne
   assert.equal(r.json.uit_archief_gehaald, true);
   assert.equal(r.json.op_ongelezen_gezet, true);
   assert.equal(store.isArchived(PN), false);
-  assert.deepEqual(calls.map((c) => ("archive" in c.mod ? ["archive", c.mod.archive] : ["markRead", (c.mod as { markRead: boolean }).markRead])), [
-    ["archive", false],
-    ["markRead", false],
-  ]);
+  assert.deepEqual(steps(calls), [["archive", false], ["markRead", false]]);
   assert.equal((calls[0]!.mod as { lastMessages: { lastMessageTimestamp: number } }).lastMessages.lastMessageTimestamp, T + 20);
 });
 
@@ -178,7 +227,7 @@ test("WhatsApp refuses or does not answer: the answer names what did and did not
   const none = await first.call({ chat: PN, laatste_bericht_id: "H1" });
   assert.equal(none.isError, true);
   assert.deepEqual([none.json.op_gelezen_gezet, none.json.gearchiveerd], [false, false]);
-  assert.match(none.json.melding, /Timed Out.*Niet bevestigd/);
+  assert.match(none.json.melding, /niet bevestigd door WhatsApp \(Timed Out\)/);
 
   const second = await setup({
     onModify: (_c, n) => {
@@ -195,9 +244,9 @@ test("WhatsApp refuses or does not answer: the answer names what did and did not
 test("not connected, or still catching up after a reconnect: nothing changes", async () => {
   const { wa, calls, call, arrive } = await setup();
   arrive(hi("I1"));
-  wa.caughtUp = false;
+  wa.caughtUpAt = null;
   assert.match((await call({ chat: PN, laatste_bericht_id: "I1" })).text, /haalt nog berichten op/);
-  wa.caughtUp = true;
+  wa.caughtUpAt = Date.now() - 60_000;
   wa.state = "opnieuw_verbinden";
   assert.match((await call({ chat: PN, laatste_bericht_id: "I1" })).text, /niet verbonden/);
   assert.equal(calls.length, 0);
@@ -208,13 +257,13 @@ test("a connection counts as caught up only after WhatsApp handed over what was 
   wa.sock = null;
   const update = (u: object) => (wa as unknown as { onConnection(u: object): void }).onConnection(u);
   update({ connection: "connecting", receivedPendingNotifications: false });
-  assert.equal(wa.caughtUp, false);
+  assert.equal(wa.caughtUpAt, null);
   update({ connection: "open" });
-  assert.equal(wa.caughtUp, false);
+  assert.equal(wa.caughtUpAt, null);
   update({ receivedPendingNotifications: true });
-  assert.equal(wa.caughtUp, true);
+  assert.ok(wa.caughtUpAt);
   update({ connection: "close" });
-  assert.equal(wa.caughtUp, false);
+  assert.equal(wa.caughtUpAt, null);
 });
 
 test("a chat the phone keeps under a LID is changed under that LID", async () => {

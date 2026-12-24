@@ -276,7 +276,7 @@ test("the server never sends read receipts", () => {
     assert.deepEqual(
       calls,
       f === "wa.ts"
-        ? ["chatModify(step === \"read\" ? { markRead: !undo, lastMessages: range } : { archive: !undo, lastMessages: range }, jid);"]
+        ? ["chatModify(step === \"read\" ? { markRead: on, lastMessages: range } : { archive: on, lastMessages: range }, jid);"]
         : [],
       `${f} must not change chats`,
     );
