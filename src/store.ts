@@ -329,6 +329,56 @@ export class Store {
     );
   }
 
+  /** The newest message of a chat, in the order `berichten` and `chats` show. */
+  lastMessage(chatJid: string): MessageRow | null {
+    return (
+      (this.db
+        .prepare(
+          `SELECT rowid, id, from_me, chat_jid, sender_jid, ts, kind, text, media_type, file_name, quoted_id, edited_at, deleted_at
+           FROM messages WHERE chat_jid = ? ORDER BY ts DESC, rowid DESC LIMIT 1`,
+        )
+        .get(chatJid) as MessageRow | undefined) ?? null
+    );
+  }
+
+  /** Something came in that cannot be shown (a missed call, a message that could not be decrypted): remember it. */
+  noteUnreadable(jid: string, id: string, ts: number): void {
+    const key = `onleesbaar:${jid}`;
+    const list = JSON.parse(this.getMeta(key) ?? "[]") as { id: string; ts: number }[];
+    if (list.some((x) => x.id === id)) return;
+    this.setMeta(key, JSON.stringify([...list, { id, ts }].slice(-50)));
+  }
+
+  /** Delivered readable after all, as a message or as something else (a reaction, an edit). */
+  clearUnreadable(jid: string, id: string): void {
+    for (const j of this.aliases(jid)) {
+      const key = `onleesbaar:${j}`;
+      const list = JSON.parse(this.getMeta(key) ?? "[]") as { id: string; ts: number }[];
+      if (list.some((x) => x.id === id)) this.setMeta(key, JSON.stringify(list.filter((x) => x.id !== id)));
+    }
+  }
+
+  /**
+   * Whether something is waiting in this chat that cannot be shown. No longer once the owner wrote
+   * something later on his own device: then he has seen the chat. What this server sent does not count.
+   */
+  hasUnreadable(jid: string): boolean {
+    const own = this.db
+      .prepare(
+        `SELECT max(ts) AS ts FROM messages WHERE chat_jid = ? AND from_me = 1
+         AND id NOT IN (SELECT sent_id FROM proposals WHERE sent_id IS NOT NULL)`,
+      )
+      .get(jid) as { ts: number | null };
+    return this.aliases(jid)
+      .flatMap((j) => JSON.parse(this.getMeta(`onleesbaar:${j}`) ?? "[]") as { id: string; ts: number }[])
+      .some((x) => x.ts > (own.ts ?? 0));
+  }
+
+  isArchived(jid: string): boolean {
+    const row = this.db.prepare("SELECT archived FROM chats WHERE jid = ?").get(jid) as { archived: number } | undefined;
+    return row?.archived === 1;
+  }
+
   reactionsFor(ids: string[]): Map<string, { emoji: string; by: string }[]> {
     const out = new Map<string, { emoji: string; by: string }[]>();
     if (!ids.length) return out;

@@ -25,8 +25,8 @@ import type { Config } from "./config.ts";
 import { openAuthDb, type DB } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { MediaStore } from "./media.ts";
-import { describeContent, parseMessage, toSeconds } from "./parse.ts";
-import type { Store } from "./store.ts";
+import { describeContent, isUnreadable, parseMessage, toSeconds } from "./parse.ts";
+import type { MessageRow, Store } from "./store.ts";
 import { sendAs } from "./uploads.ts";
 
 export type ConnState =
@@ -40,6 +40,10 @@ export type ConnState =
   | "vervangen";
 
 const GROUP_META_MAX_AGE = 6 * 3600;
+/** How long it must be quiet after connecting before a chat may be put away. */
+const SETTLE_MS = 15_000;
+/** How long a message that was delivered late holds up putting its chat away. */
+const LATE_MS = 10 * 60_000;
 
 function boomCode(err: unknown): number | undefined {
   const e = err as { output?: { statusCode?: number } } | undefined;
@@ -59,6 +63,14 @@ export type MetaStore = { getMeta(key: string): string | null; setMeta(key: stri
 
 /** The events that carry content. While the vault is locked they go to the sealed inbox instead of the store. */
 type DataHandler = (arg: never, at: number) => unknown;
+
+export type ChatHandled = {
+  /** Which of the two changes WhatsApp accepted. */
+  read: boolean;
+  archive: boolean;
+  /** Why it stopped halfway. Null when both went through. */
+  stopped: string | null;
+};
 
 export class WhatsApp {
   readonly cfg: Config;
@@ -83,6 +95,12 @@ export class WhatsApp {
   lastError: string | null = null;
   me: { jid: string | null; lid: string | null; name: string | null } = { jid: null, lid: null, name: null };
   isOnline: boolean | null = null;
+  /** When WhatsApp said, on this connection, that it handed over everything that was waiting. Null until then. */
+  caughtUpAt: number | null = null;
+  /** When the last message from that backlog was stored. */
+  private lastBacklogAt = 0;
+  /** Per chat when a message from someone else last came in late: with an earlier time than one already there. */
+  private lateAt = new Map<string, number>();
   lastInboundAt: number | null = null;
   /** Downloads photos and voice messages (and transcribes the voice ones). Set by main.ts. */
   media: MediaStore | null = null;
@@ -478,6 +496,7 @@ export class WhatsApp {
       void this.goUnavailable();
       this.onOpen?.();
     }
+    if (u.receivedPendingNotifications !== undefined) this.caughtUpAt = u.receivedPendingNotifications ? Date.now() : null;
     if (u.isOnline === true) {
       this.isOnline = true;
       void this.goUnavailable();
@@ -485,6 +504,7 @@ export class WhatsApp {
       this.isOnline = false;
     }
     if (u.connection === "close") {
+      this.caughtUpAt = null;
       const code = boomCode(u.lastDisconnect?.error);
       this.log.info({ statusCode: code, by: u.lastDisconnect?.initiatedBy }, "connection closed");
       if (code === DisconnectReason.loggedOut) {
@@ -530,11 +550,17 @@ export class WhatsApp {
     for (const msg of messages) {
       try {
         const p = parseMessage(msg);
+        this.trackUnreadable(msg);
         switch (p.type) {
           case "message":
             if (this.st.saveMessage(p, msg)) {
               stored++;
-              if (!p.fromMe) this.markInbound(p.ts);
+              if (!p.fromMe) {
+                this.markInbound(p.ts);
+                const chat = this.st.canonical(p.chatJid, p.chatAlt)!;
+                if (this.st.lastMessage(chat)?.id !== p.id) this.lateAt.set(chat, Date.now());
+                if (type === "append" && !this.replaying) this.lastBacklogAt = Date.now();
+              }
               // Fire and forget: the queue inside MediaStore does the work, one file at a time.
               // Not during a replay of the inbox: a later event may delete this message again.
               if (!this.replaying) this.media?.handle(p, msg);
@@ -558,6 +584,17 @@ export class WhatsApp {
       }
     }
     if (stored) this.log.info({ type, stored, received: messages.length }, "messages stored");
+  }
+
+  /** Remembers what came in but cannot be shown, and forgets it once it is delivered readable. */
+  private trackUnreadable(msg: WAMessage): void {
+    const { remoteJid, remoteJidAlt, id } = msg.key ?? {};
+    if (!remoteJid || !id || msg.key.fromMe) return;
+    // Under the phone number when WhatsApp sent it along, like a stored message.
+    const chat = this.st.canonical(remoteJid, isJidGroup(remoteJid) ? null : remoteJidAlt);
+    if (!chat) return;
+    if (isUnreadable(msg)) this.st.noteUnreadable(chat, id, toSeconds(msg.messageTimestamp) || Math.floor(Date.now() / 1000));
+    else if (msg.message) this.st.clearUnreadable(chat, id);
   }
 
   private onMessageUpdates(updates: BaileysEventMap["messages.update"], at: number): void {
@@ -716,6 +753,95 @@ export class WhatsApp {
     }
     if (isLidUser(jid)) return jid;
     throw new Error(`ongeldige ontvanger ${jid}`);
+  }
+
+  /** Why a chat may not be put away after reading up to this message, or null when there is nothing else. */
+  private unseen(chat: string, messageId: string): string | null {
+    if (this.st.lastMessage(chat)?.id !== messageId) return "er staat een nieuwer bericht in deze chat, lees hem opnieuw met berichten";
+    if (this.st.hasUnreadable(chat))
+      return "er kwam iets binnen dat deze server niet kan tonen (een gemiste oproep of een onleesbaar bericht), laat deze chat staan voor de gebruiker";
+    // Not at the bottom of berichten, so the id does not tell: it may have come in after the caller read.
+    if (Date.now() - (this.lateAt.get(chat) ?? 0) < LATE_MS)
+      return "er kwam net een bericht binnen met een eerder tijdstip, lees de chat opnieuw en probeer het over tien minuten nog eens";
+    return null;
+  }
+
+  /** After connecting, what was waiting comes in through a queue of its own: only settled once that has been quiet. */
+  private get settled(): boolean {
+    return this.caughtUpAt !== null && Date.now() - Math.max(this.caughtUpAt, this.lastBacklogAt) >= SETTLE_MS;
+  }
+
+  /**
+   * Marks a chat read and archives it, or with undo: out of the archive and unread again. Both are
+   * settings WhatsApp syncs between the owner's own devices (app state). No read receipt goes out, so
+   * the other person sees no blue ticks, and nothing is sent or deleted.
+   *
+   * messageId is the last message the caller read. When there is something it has not seen, nothing
+   * changes; when that comes in halfway, what was done is put back. The range that goes along tells
+   * the phone up to which message this holds.
+   */
+  async setHandled(chat: string, messageId: string, undo = false): Promise<ChatHandled> {
+    const sock = this.ensureConnected();
+    if (!this.settled) throw new Error("WhatsApp haalt nog berichten op na het verbinden. Er is niets gewijzigd; probeer het over een minuut opnieuw");
+    // Baileys holds events back for a moment: hand over what is waiting before looking for newer messages.
+    const check = () => {
+      sock.ev.flush();
+      return undo ? null : this.unseen(chat, messageId);
+    };
+    const before = check();
+    if (before) throw new Error(`${before}. Er is niets gewijzigd`);
+    const out: ChatHandled = { read: false, archive: false, stopped: null };
+    const change = async (step: "read" | "archive", on: boolean) => {
+      const last = this.st.lastMessage(chat);
+      if (!last) throw new Error("geen berichten van deze chat bewaard");
+      const { jid, range } = this.chatRange(chat, last);
+      // The only call in this server that changes something in WhatsApp besides sending (guarded by a test).
+      await sock.chatModify(step === "read" ? { markRead: on, lastMessages: range } : { archive: on, lastMessages: range }, jid);
+      out[step] = on !== undo;
+      // Baileys reports this back as chats.update too, a moment later.
+      if (step === "archive") this.store?.upsertChat(chat, { archived: on });
+    };
+    try {
+      for (const step of undo ? (["archive", "read"] as const) : (["read", "archive"] as const)) {
+        await change(step, !undo);
+        out.stopped = check();
+        if (!out.stopped) continue;
+        if (out.archive) await change("archive", false);
+        await change("read", false);
+        out.stopped += "; wat al gewijzigd was, is teruggezet";
+        break;
+      }
+    } catch (err) {
+      const why = (err as Error).message;
+      if (out.stopped) out.stopped += `; terugzetten lukte niet (${why})`;
+      else if (out.read && out.archive) out.stopped = `gedaan, maar niet meer te controleren of er intussen iets binnenkwam (${why})`;
+      else out.stopped = `niet bevestigd door WhatsApp (${why})`;
+    }
+    this.log.info({ undo, read: out.read, archive: out.archive, stopped: out.stopped !== null }, "chat handled");
+    return out;
+  }
+
+  /**
+   * How the phone knows this chat, and up to which message a change holds. The phone keeps a person's
+   * chat under the LID once it has one, and ignores an archive change under the phone number then.
+   */
+  private chatRange(chat: string, last: MessageRow): { jid: string; range: proto.SyncActionValue.ISyncActionMessageRange } {
+    const key = this.st.getWAMessage(last.id)?.key;
+    const from = key?.remoteJid ? jidNormalizedUser(key.remoteJid) : null;
+    const jid = isJidGroup(chat) ? chat : from && isLidUser(from) ? from : (this.st.lidForPn(chat) ?? chat);
+    const range: proto.SyncActionValue.ISyncActionMessageRange = { lastMessageTimestamp: last.ts };
+    // An imported message has an id WhatsApp does not know, and in a group the key must name the sender:
+    // without those the time alone has to do.
+    const participant = key?.participant ? jidNormalizedUser(key.participant) : undefined;
+    if (key?.id && !last.id.startsWith("import-") && (!isJidGroup(chat) || key.fromMe || participant)) {
+      range.messages = [{ key: { remoteJid: jid, id: key.id, fromMe: Boolean(key.fromMe), ...(participant ? { participant } : {}) }, timestamp: last.ts }];
+    }
+    return { jid, range };
+  }
+
+  /** Whether a new message takes a chat out of the archive ("Keep chats archived" is off on the phone). */
+  get newMessageUnarchives(): boolean {
+    return Boolean(this.sock?.authState?.creds?.accountSettings?.unarchiveChats);
   }
 
   async sendText(jid: string, text: string, quotedId: string | null): Promise<string> {

@@ -337,6 +337,8 @@ test("an active vault starts locked, seals what comes in, and stores it at the u
   assert.ok(locked.tools.includes("chats") && locked.tools.includes("status"), "the tools stay listed while locked");
   assert.equal(locked.res.isError, true);
   assert.equal(locked.res.content[0]!.text, LOCKED_TEXT);
+  const change = await callTool(rt, "chat_afhandelen", { chat: PN, laatste_bericht_id: "L1" });
+  assert.equal(change.res.content[0]!.text, LOCKED_TEXT, "a locked vault changes no chat either");
 
   const s = await unlock();
   assert.ok(s.open && s.login && s.until! > Date.now() + 3.9 * 3600_000 && s.until! <= Date.now() + 4 * 3600_000);

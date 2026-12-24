@@ -136,6 +136,7 @@ test("tools are listed with read-only hints and instructions", async () => {
     "akkoord_status",
     "berichten",
     "bericht_context",
+    "chat_afhandelen",
     "chats",
     "geschiedenis_ophalen",
     "groep_info",

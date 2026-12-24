@@ -32,10 +32,36 @@ messages freely, send only after the user said yes in the chat. Started as a for
 - **Transport:** Streamable HTTP (stateless, JSON responses) on `/mcp` with a bearer token and a Host
   allowlist; `/healthz` without auth.
 
+- **Handled chats:** `chat_afhandelen` marks one chat read and archives it, or undoes that. See below.
+
 ## Tools
 
 Read: `status`, `chats`, `berichten`, `zoek_berichten`, `bericht_context`, `zoek_contacten`, `groep_info`, `media_ophalen`.
-Pairing: `koppelen`. Sending: `stuur_bericht`, `akkoord_geven`, `akkoord_intrekken`, `akkoord_status`.
+Changing a chat: `chat_afhandelen`. Pairing: `koppelen`. Sending: `stuur_bericht`, `akkoord_geven`, `akkoord_intrekken`, `akkoord_status`.
+
+## Marking a chat as handled
+
+`chat_afhandelen(chat, laatste_bericht_id, terugdraaien?)` marks one chat read and archives it. With
+`terugdraaien: true` it comes out of the archive and is unread again. There is no approval prompt: nothing
+is sent or deleted and it can be undone.
+
+- **Nothing disappears unread.** `laatste_bericht_id` must be the newest message of the chat. If a newer one
+  came in, nothing changes and the answer says so. The same holds for a missed call or a message this server
+  could not decrypt (until the owner writes something later in that chat on his own device), for ten minutes after a message
+  that was delivered late with an earlier time, and while the server is still catching up after a reconnect.
+  The check runs again after each of the two changes: if something came in meanwhile, they are put back.
+  Both carry the time and id of the last message, so the phone knows how far they reach.
+- **No blue ticks.** Both are app-state changes (`markChatAsRead` and `archive`, collection `regular_low`)
+  that WhatsApp syncs between the owner's own devices. Blue ticks come from read receipts (`readMessages`),
+  which this server never sends. `src/media.test.ts` allows this one `chatModify` call and no other.
+- **LID.** The phone files a person's chat under the LID once it has one and ignores an archive change under
+  the phone number (tulir/whatsmeow#1301), so the change uses the LID when it is known.
+- **Success means WhatsApp accepted it.** The phone sends no confirmation back. After a timeout the change may still have gone through; repeating it is safe.
+- **New messages in an archived chat** are stored as always. `chats` lists the chat only with
+  `gearchiveerd: true`, unless "Keep chats archived" is off on the phone: then WhatsApp takes the chat out
+  of the archive (`nieuw_bericht_haalt_uit_archief` in the answer).
+- **Limits.** A reaction, or an edit of a message that was already read, does not count as a newer message. A few messages
+  never reach a linked device at all (such as view-once), so the server cannot see those.
 
 ## Photos and voice messages
 
