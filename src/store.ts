@@ -329,6 +329,34 @@ export class Store {
     );
   }
 
+  /** The newest message of a chat, in the order `berichten` and `chats` show. */
+  lastMessage(chatJid: string): MessageRow | null {
+    return (
+      (this.db
+        .prepare(
+          `SELECT rowid, id, from_me, chat_jid, sender_jid, ts, kind, text, media_type, file_name, quoted_id, edited_at, deleted_at
+           FROM messages WHERE chat_jid = ? ORDER BY ts DESC, rowid DESC LIMIT 1`,
+        )
+        .get(chatJid) as MessageRow | undefined) ?? null
+    );
+  }
+
+  /** Something came in that cannot be shown (a missed call, a message that could not be decrypted): remember when. */
+  noteUnreadable(jidRaw: string, ts: number): void {
+    const jid = this.canonical(jidRaw);
+    if (jid && ts > this.unreadableAt(jid)) this.setMeta(`onleesbaar:${jid}`, String(ts));
+  }
+
+  /** When the last thing came in that cannot be shown, 0 when there is none. */
+  unreadableAt(jid: string): number {
+    return Math.max(0, ...this.aliases(jid).map((j) => Number(this.getMeta(`onleesbaar:${j}`) ?? 0)));
+  }
+
+  isArchived(jid: string): boolean {
+    const row = this.db.prepare("SELECT archived FROM chats WHERE jid = ?").get(jid) as { archived: number } | undefined;
+    return row?.archived === 1;
+  }
+
   reactionsFor(ids: string[]): Map<string, { emoji: string; by: string }[]> {
     const out = new Map<string, { emoji: string; by: string }[]>();
     if (!ids.length) return out;

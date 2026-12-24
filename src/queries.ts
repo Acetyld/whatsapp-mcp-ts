@@ -176,6 +176,7 @@ export class Queries {
         naam: who?.naam ?? c.jid,
         nummer: who?.nummer ?? undefined,
         groep: c.is_group === 1,
+        gearchiveerd: c.archived === 1 ? true : undefined,
         laatste_bericht: formatTime(c.last_message_at),
         laatste: last
           ? `${last.from_me ? "ik" : this.store.who(last.sender_jid ?? c.jid)?.naam ?? "?"}: ${preview(last) ?? ""}`

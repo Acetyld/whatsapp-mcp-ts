@@ -178,6 +178,22 @@ export function describeContent(content: proto.IMessage | null | undefined): {
   }
 }
 
+const MISSED_CALL = new Set<number>([
+  proto.WebMessageInfo.StubType.CALL_MISSED_VOICE,
+  proto.WebMessageInfo.StubType.CALL_MISSED_VIDEO,
+  proto.WebMessageInfo.StubType.CALL_MISSED_GROUP_VOICE,
+  proto.WebMessageInfo.StubType.CALL_MISSED_GROUP_VIDEO,
+]);
+
+/** From someone else, visible on the phone, but nothing we can store: a missed call or a message we could not decrypt. */
+export function isUnreadable(msg: WAMessage): boolean {
+  if (msg.key?.fromMe) return false;
+  const content = normalizeMessageContent(msg.message);
+  if (content) return getContentType(content) === "placeholderMessage";
+  const stub = msg.messageStubType;
+  return stub === proto.WebMessageInfo.StubType.CIPHERTEXT || (typeof stub === "number" && MISSED_CALL.has(stub));
+}
+
 /** Message types that carry nothing a person wrote (key distribution, poll votes, receipts, ...). */
 const SILENT_TYPES = new Set([
   "senderKeyDistributionMessage",

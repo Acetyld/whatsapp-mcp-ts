@@ -269,7 +269,19 @@ test("the server never sends read receipts", () => {
     if (!f.endsWith(".ts") || f.endsWith(".test.ts")) continue;
     const text = readFileSync(path.join(src, f), "utf8");
     assert.doesNotMatch(text, /readMessages\s*\(/, `${f} must not call readMessages`);
-    assert.doesNotMatch(text, /sendReceipt|chatModify\s*\(/, `${f} must not send receipts`);
+    assert.doesNotMatch(text, /sendReceipt/, `${f} must not send receipts`);
+    // One exception: WhatsApp.setHandled (the tool chat_afhandelen) syncs read and archived to the
+    // owner's own devices. Nowhere else, and nothing else (no delete, clear, mute or pin).
+    const calls = text.match(/(chatModify|appPatch)\b.*/g) ?? [];
+    assert.deepEqual(
+      calls,
+      f === "wa.ts"
+        ? ["chatModify(step === \"read\" ? { markRead: !undo, lastMessages: range } : { archive: !undo, lastMessages: range }, jid);"]
+        : [],
+      `${f} must not change chats`,
+    );
+    const uses = text.match(/\.setHandled\(/g)?.length ?? 0;
+    assert.equal(uses, f === "tools.ts" ? 1 : 0, `${f}: only chat_afhandelen may change a chat`);
   }
 });
 
