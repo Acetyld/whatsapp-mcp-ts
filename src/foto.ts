@@ -1,10 +1,10 @@
 /**
- * A small version of a photo for the approval card. The card may be 400 kB in all, a photo from a phone is
- * easily ten times that. Only for looking at: what is sent is always the original file.
+ * A small version of a photo for the approval card. The card has room for 200 kB in all, a photo from a
+ * phone is easily twenty times that. Only for looking at: what is sent is always the original file.
  */
 
-/** Room for the picture inside the 400 kB of a card, as binary (base64 adds a third). */
-const MAX_BYTES = 200 * 1024;
+/** Room for the picture inside the 200 kB of a card, as binary (base64 adds a third). */
+const MAX_BYTES = 135 * 1024;
 
 /** Only these reach the image library, whatever the upload service called the file. */
 function isPhoto(b: Buffer): boolean {
