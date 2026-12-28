@@ -1,4 +1,4 @@
-// Only for the tests. A verbatim copy of deploy/akkoord/src/contract.ts in the gateway repository (79ca6a4): the
+// Only for the tests. A verbatim copy of deploy/akkoord/src/contract.ts in the gateway repository (651b22f): the
 // schema that the akkoord service checks our answers with, and how it signs a proof. Copy it again when that changes.
 import { createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
@@ -28,7 +28,6 @@ export const Voorbeeld = z.object({
   vrij: z.boolean().default(false),
   titel: z.string().min(1).max(120),
   onder: z.string().max(200),
-  vraag: z.string().min(1).max(600),
   kort: z.string().min(1).max(90),
   delen: z.array(Deel).min(1).max(40),
   groep: z.object({ sleutel: z.string().max(80), meer: z.string().max(60), bij: z.string().max(80) }).optional(),

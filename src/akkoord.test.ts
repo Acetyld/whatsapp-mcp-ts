@@ -177,15 +177,15 @@ test("a preview shows the message and sends, stores and marks nothing", async ()
     assert.equal(dump(s), before, "nothing in the database or on disk changed");
     assert.equal(v.soort, "versturen");
     assert.equal(v.vrij, false);
-    assert.equal(v.vraag.split("\n")[0], "Appje sturen aan Jan de Vries (+31612345678)?");
-    assert.match(v.vraag, /\nTekst: Hoi Jan\nMet 1 foto: foto\.jpg, \d+ kB\.\nAls antwoord op een bericht van Jan de Vries\.\nDaarna mogen nog 3 berichten naar deze chat zonder nieuwe vraag, tot \w+dag \d+ \w+, 23:59\.$/);
+    assert.equal(v.titel, "WhatsApp-antwoord versturen");
     assert.equal(v.kort, "Appje aan Jan de Vries (+31612345678), met foto, +3 zonder vraag");
     assert.equal(v.onder, "Vanaf je eigen nummer +31600000000");
     const b = v.delen.find((d) => d.soort === "bericht")!;
-    assert.equal(b.tekst, "Hoi Jan");
+    assert.deepEqual([b.naam, b.nr, b.tekst], ["Jan de Vries", "+31612345678", "Hoi Jan"]);
+    assert.match(b.fotoNaam!, /^foto\.jpg, \d+ kB$/);
     assert.equal(b.citaat, "Jan de Vries: Komt het door?");
     assert.match(b.foto!, /^data:image\/jpeg;base64,/);
-    assert.ok(v.delen.some((d) => d.soort === "let" && d.tekst.includes("nog 3 berichten")));
+    assert.ok(v.delen.some((d) => d.soort === "let" && /^Daarna mogen nog 3 berichten naar Jan de Vries \(\+31612345678\) zonder nieuwe vraag, tot \w+dag \d+ \w+, 23:59\.$/.test(d.tekst)));
   }
 });
 
@@ -447,7 +447,8 @@ test("a group: members on the card, and the group id next to the name", async ()
   const s = await setup();
   const o = s.opdracht({ aan: GROUP, naam: "Bestuur" });
   const v = await s.voorbeeld(o);
-  assert.equal(v.vraag.split("\n")[0], `Appje sturen in de groep Bestuur (2 andere leden, ${GROUP})?`);
+  assert.equal(v.titel, "WhatsApp versturen in een groep");
+  assert.equal(v.kort, `Groep Bestuur (${GROUP})`);
   assert.deepEqual(v.delen[0], { soort: "velden", items: [["Andere leden (2)", "Ann (+31611111111)\n+31622222222"]] });
   assert.equal((await s.voer(o, v.vingerafdruk)).status, "gedaan");
   s.world.members = [{ id: ME }, ...Array.from({ length: 900 }, (_, i) => ({ id: `316${String(i + 1).padStart(8, "0")}@s.whatsapp.net` }))];
@@ -463,9 +464,8 @@ test("names and file names cannot write a line of their own, and long ones still
   s.wa.onMessages([msg({ id: "Q1", chat: PN, message: { conversation: "q".repeat(3000) } })], "notify");
   const tekst = "regel een\nregel twee ".repeat(195);
   const v = await s.voorbeeld(s.opdracht({ naam, tekst, citeer_bericht_id: "Q1", en_daarna: 10, upload_id: "up_lang0001", bijlage_naam: s.files.up_lang0001.name }));
-  assert.equal(v.vraag.split("\n").length, 5);
-  assert.doesNotMatch(v.vraag + v.kort + v.titel + v.onder, /[\u202e\r]/);
-  assert.match(v.vraag, /\(\+31612345678\)\?\nTekst \(het begin, \d+ tekens in totaal\): /);
+  const regels = v.delen.map((d) => (d.soort === "let" ? d.tekst : d.soort === "bericht" ? d.naam : d.soort === "bestanden" ? d.items.join() : "")).join("");
+  assert.doesNotMatch(regels + v.kort + v.titel + v.onder, /[\u202e\r\n]/);
   assert.match(v.kort, /…? \(\+31612345678\), met bestand, \+10 zonder vraag$/);
   const b = v.delen.find((d) => d.soort === "bericht")!;
   assert.equal(b.tekst, tekst, "the card shows the whole text");

@@ -110,7 +110,6 @@ function moment(ts: number): string {
 }
 
 const SOORT = { image: "foto", video: "video", audio: "geluidsbestand", document: "bestand" } as const;
-const MAX_VRAAG = 600;
 const MAX_KORT = 90;
 const MAX_CITAAT = 500;
 const MAX_LEDEN = 40;
@@ -131,21 +130,8 @@ export function kaart(v: Vertrek, eigenNummer: string | null, foto: string | nul
   const als = bij ? SOORT[sendAs(bij.soort)] : null;
   const bestand = bij ? `${kort(eenRegel(bij.name), 120)}, ${grootte(bij.data.length)}` : null;
   const daarna = v.daarna
-    ? `Daarna ${v.daarna.aantal === 1 ? "mag nog 1 bericht" : `mogen nog ${v.daarna.aantal} berichten`} naar deze chat zonder nieuwe vraag, tot ${moment(v.daarna.tot)}.`
+    ? `Daarna ${v.daarna.aantal === 1 ? "mag nog 1 bericht" : `mogen nog ${v.daarna.aantal} berichten`} ${v.leden ? "naar de groep" : "naar"} ${naam} (${adres}) zonder nieuwe vraag, tot ${moment(v.daarna.tot)}.`
     : null;
-
-  const wie = v.leden
-    ? `Appje sturen in de groep ${naam} (${anderen} ${anderen === 1 ? "ander lid" : "andere leden"}, ${adres})?`
-    : `Appje sturen aan ${naam} (${adres})?`;
-  const rest = [
-    bij ? `Met 1 ${als}: ${kort(eenRegel(bij.name), 60)}, ${grootte(bij.data.length)}.` : null,
-    v.antwoord ? `Als antwoord op een bericht van ${kort(eenRegel(v.antwoord.van), 40)}.` : null,
-    daarna,
-  ].filter((r) => r !== null);
-  const tekst = eenRegel(v.tekst);
-  const ruimte = MAX_VRAAG - [wie, ...rest].join("\n").length - 60;
-  const begin = kort(tekst, Math.min(200, ruimte));
-  const regel = tekst ? [begin === tekst ? `Tekst: ${tekst}` : `Tekst (het begin, ${v.tekst.length} tekens in totaal): ${begin}`] : [];
 
   const staart = ` (${adres})${als ? `, met ${als}` : ""}${v.daarna ? `, +${v.daarna.aantal} zonder vraag` : ""}`;
   const kop = v.leden ? "Groep " : "Appje aan ";
@@ -174,9 +160,8 @@ export function kaart(v: Vertrek, eigenNummer: string | null, foto: string | nul
     ok: true as const,
     soort: "versturen" as const,
     vrij: false,
-    titel: v.antwoord ? "WhatsApp-antwoord versturen" : "WhatsApp versturen",
+    titel: `${v.antwoord ? "WhatsApp-antwoord" : "WhatsApp"} versturen${v.leden ? " in een groep" : ""}`,
     onder: eigenNummer ? `Vanaf je eigen nummer ${eigenNummer}` : "Vanaf je eigen nummer",
-    vraag: [wie, ...regel, ...rest].join("\n"),
     kort: `${kop}${kort(naam, MAX_KORT - kop.length - staart.length)}${staart}`,
     delen,
     vingerafdruk: vingerafdruk(v),
