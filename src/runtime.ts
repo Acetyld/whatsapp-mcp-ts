@@ -6,6 +6,7 @@
  * when the window ends. While closed, what comes in goes to the sealed inbox.
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Bewijzen } from "./akkoord.ts";
 import { Approvals } from "./approvals.ts";
 import type { Config } from "./config.ts";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -90,6 +91,8 @@ export class Runtime {
   readonly state: State;
   readonly vault: Vault | null;
   readonly wa: WhatsApp;
+  /** Remembers the proofs that were used, so it has to outlive the MCP server of one request. */
+  private readonly bewijzen: Bewijzen | null;
   inbox: Inbox | null;
   session: Session | null = null;
   private until: number | null = null;
@@ -103,6 +106,7 @@ export class Runtime {
     this.state = opts.state;
     this.vault = opts.vault;
     this.wa = opts.wa;
+    this.bewijzen = opts.cfg.akkoord ? new Bewijzen(opts.cfg.akkoord) : null;
     this.inbox = this.encrypted ? new Inbox(opts.cfg.dataDir, opts.vault!.inboxPublic) : null;
     // Each time WhatsApp connects: fetch the files that are still missing (also after an unlock).
     this.wa.onOpen = () => this.backfill();
@@ -445,14 +449,14 @@ export class Runtime {
   makeServer(): McpServer {
     const s = this.session;
     if (s) {
-      return buildServer({ cfg: this.cfg, wa: this.wa, queries: s.queries, approvals: s.approvals, media: s.media, uploads: s.uploads, log: this.log });
+      return buildServer({ cfg: this.cfg, wa: this.wa, queries: s.queries, approvals: s.approvals, media: s.media, uploads: s.uploads, log: this.log, bewijzen: this.bewijzen });
     }
     const q = lockedDeps<Queries>();
     const a = lockedDeps<Approvals>();
     const m = lockedDeps<MediaStore>();
     const u = lockedDeps<Uploads>();
     const w = lockedDeps<WhatsApp>();
-    const server = buildServer({ cfg: this.cfg, wa: w.deps, queries: q.deps, approvals: a.deps, media: m.deps, uploads: u.deps, log: this.log });
+    const server = buildServer({ cfg: this.cfg, wa: w.deps, queries: q.deps, approvals: a.deps, media: m.deps, uploads: u.deps, log: this.log, bewijzen: this.bewijzen });
     for (const x of [q, a, m, u, w]) x.arm();
     return server;
   }

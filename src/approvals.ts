@@ -105,7 +105,7 @@ export class Approvals {
       )
       .run(
         id, chatJid, clean, quotedId, t, t + this.ttlSeconds,
-        media?.upload_id ?? null, media?.file ?? null, media?.name ?? null, media?.mime ?? null,
+        media?.upload_id ?? null, media?.file || null, media?.name ?? null, media?.mime ?? null,
         media?.soort ?? null, media?.bytes ?? null, media?.sha256 ?? null,
       );
     return { proposal: this.get(id)!, existing: false };
@@ -127,6 +127,12 @@ export class Approvals {
     return row.n;
   }
 
+  /** Why nothing may be sent right now (too many in the last hour), or null. */
+  limitReached(): string | null {
+    if (this.sentLastHour() < this.maxPerHour) return null;
+    return `limiet bereikt: al ${this.maxPerHour} berichten verstuurd in het afgelopen uur, probeer het later`;
+  }
+
   /** Claim a waiting proposal for sending. Throws with the reason when that is not allowed. */
   claim(id: string, approvalText: string): Proposal {
     const words = approvalText.trim();
@@ -134,9 +140,8 @@ export class Approvals {
     const p = this.get(id);
     if (!p) throw new Error(`voorstel ${id} bestaat niet`);
     if (p.status !== "wacht") throw new Error(`voorstel ${id} wacht niet op akkoord (status: ${p.status})`);
-    if (this.sentLastHour() >= this.maxPerHour) {
-      throw new Error(`limiet bereikt: al ${this.maxPerHour} berichten verstuurd in het afgelopen uur, probeer het later`);
-    }
+    const limit = this.limitReached();
+    if (limit) throw new Error(limit);
     const res = this.db
       .prepare(
         "UPDATE proposals SET status = 'bezig', approval_text = ?, decided_at = ? WHERE id = ? AND status = 'wacht' AND expires_at > ?",
@@ -146,13 +151,14 @@ export class Approvals {
     return this.get(id)!;
   }
 
-  finish(id: string, result: { sentId: string } | { error: string; unknown?: boolean }): Proposal {
+  finish(id: string, result: { sentId: string } | { error: string; unknown?: boolean; messageId?: string }): Proposal {
+    // messageId: it left under this id, but how it ended is not certain.
     if ("sentId" in result) {
       this.db.prepare("UPDATE proposals SET status = 'verstuurd', sent_id = ? WHERE id = ?").run(result.sentId, id);
     } else {
       this.db
-        .prepare("UPDATE proposals SET status = ?, error = ? WHERE id = ?")
-        .run(result.unknown ? "onbekend" : "mislukt", result.error.slice(0, 500), id);
+        .prepare("UPDATE proposals SET status = ?, error = ?, sent_id = ? WHERE id = ?")
+        .run(result.unknown ? "onbekend" : "mislukt", result.error.slice(0, 500), result.messageId ?? null, id);
     }
     return this.get(id)!;
   }

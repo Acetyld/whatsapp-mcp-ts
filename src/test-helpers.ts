@@ -71,6 +71,8 @@ export function testConfig(over: Partial<Config> = {}): Config {
     uploadsUrl: "",
     uploadsToken: "",
     vaultHours: 4,
+    akkoord: null,
+    akkoordAlleen: false,
     ...over,
   };
 }

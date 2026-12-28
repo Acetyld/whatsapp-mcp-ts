@@ -51,6 +51,10 @@ export type Config = {
   uploadsToken: string;
   /** With an active vault: how long the messages stay open after an unlock. */
   vaultHours: number;
+  /** Approval through the akkoord service: this server's own key and name. Null = those tools do not exist. */
+  akkoord: { sleutel: string; doel: string } | null;
+  /** Refuse every older way of sending that asks for approval. */
+  akkoordAlleen: boolean;
 };
 
 function int(name: string, fallback: number, min: number, max: number): number {
@@ -99,6 +103,20 @@ export function freeGroups(raw: string | undefined): string[] {
     out.add(v);
   }
   return [...out];
+}
+
+/**
+ * AKKOORD_SLEUTEL, AKKOORD_DOEL and AKKOORD_ALLEEN. A mistake stops the server: a mistyped AKKOORD_ALLEEN
+ * must not leave the old way open without anyone noticing.
+ */
+export function akkoordConfig(env: NodeJS.ProcessEnv): Pick<Config, "akkoord" | "akkoordAlleen"> {
+  const sleutel = (env.AKKOORD_SLEUTEL ?? "").trim();
+  const doel = (env.AKKOORD_DOEL ?? "").trim();
+  if (sleutel && sleutel.length < 32) throw new Error("AKKOORD_SLEUTEL is shorter than 32 characters");
+  if (sleutel && !doel) throw new Error("AKKOORD_DOEL is missing: with AKKOORD_SLEUTEL the server needs its own name");
+  const only = (env.AKKOORD_ALLEEN ?? "").trim().toLowerCase();
+  if (!["", "true", "false"].includes(only)) throw new Error("AKKOORD_ALLEEN must be true or false");
+  return { akkoord: sleutel ? { sleutel, doel } : null, akkoordAlleen: only === "true" };
 }
 
 export function loadConfig(): Config {
@@ -153,5 +171,6 @@ export function loadConfig(): Config {
     uploadsUrl: (process.env.WA_UPLOADS_URL ?? "").trim().replace(/\/+$/, ""),
     uploadsToken: (process.env.WA_UPLOADS_TOKEN ?? "").trim(),
     vaultHours: int("WA_VAULT_HOURS", 4, 1, 24),
+    ...akkoordConfig(process.env),
   };
 }
