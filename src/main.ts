@@ -11,6 +11,7 @@ const cfg = loadConfig();
 const log = makeLogger(cfg.logLevel);
 
 process.umask(0o077);
+if (cfg.akkoordAlleen && !cfg.akkoord) log.warn("AKKOORD_ALLEEN without AKKOORD_SLEUTEL: no message that needs approval can be sent");
 
 // The lease and the health figures live in a small plain database, so they work while the vault is locked.
 const state = State.open(cfg.dataDir);

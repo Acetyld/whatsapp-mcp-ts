@@ -51,10 +51,11 @@ agreement is `deploy/akkoord/CONTRACT.md` in the gateway repository; the code is
   and it sends, stores and marks nothing. A file stays in memory.
 - **`akkoord_uitvoeren`** needs a proof: an HMAC over the server name, the time, a nonce, the fingerprint and the
   action. It works once and for two minutes at most. Everything is then read again, and any difference gives
-  `gewijzigd`: the chat, its name, the members, the text, the content, name and kind of the file, the quoted
-  message, `en_daarna` and its end. The send itself is the code of `versturen`, with the same limits and log.
-- **Outcome.** `gedaan` only after WhatsApp accepted the message (its ack, awaited for 30 seconds); a refusal is
-  `mislukt`. Any other error after the message was handed over is `onbekend`, and nothing is tried again. The older
+  `gewijzigd`: the own number, the chat, its name, the members, the text, the content, name and kind of the file, the quoted
+  message (also an edit of it), `en_daarna` and its end. The send itself is the code of `versturen`, with the same limits and log.
+- **`WA_DIRECT_SEND`** holds for this way too: with `eigen` (the default) only the own number, with `uit` nobody.
+- **Outcome.** `gedaan` only after WhatsApp accepted the message (its ack, awaited for 30 seconds); a refusal
+  (4xx in the ack) is `mislukt` and is taken out of the stored messages again. Any other error after the message was handed over is `onbekend`, and nothing is tried again. The older
   tools do not wait for the ack.
 - **Restart.** Used proofs are kept in memory. For the first ten seconds after a start new proofs are refused too, so
   that one from before the start can never count twice.

@@ -306,6 +306,11 @@ export class Store {
       .run(targetId, reactor, emoji, ts);
   }
 
+  /** WhatsApp refused a message of our own: it was stored when it left, but it is not in the chat. */
+  dropRefused(id: string): void {
+    this.db.prepare("DELETE FROM messages WHERE id = ? AND from_me = 1").run(id);
+  }
+
   /** The stored WhatsApp message, for quoting it in a reply or answering a retry request. */
   getWAMessage(id: string, opts: { fromMeOnly?: boolean } = {}): WAMessage | null {
     const row = this.db

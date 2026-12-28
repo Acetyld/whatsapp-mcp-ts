@@ -40,8 +40,9 @@ export class Bewijzen {
       .digest();
     if (!timingSafeEqual(Buffer.from(hmac, "hex"), good)) return "het bewijs van goedkeuring klopt niet";
     const now = nowMs / 1000;
-    if (Number(tot) < now || Number(tot) > now + MAX_AHEAD) return "het bewijs van goedkeuring is verlopen";
-    if (Number(tot) < this.start + MAX_AHEAD) return "deze server is net gestart, probeer het over een halve minuut opnieuw";
+    if (Number(tot) < now) return "het bewijs van goedkeuring is verlopen";
+    if (Number(tot) > now + MAX_AHEAD) return "het bewijs van goedkeuring is te lang geldig";
+    if (Number(tot) < this.start + MAX_AHEAD) return "deze server is net gestart, wacht een halve minuut en zet het dan opnieuw klaar";
     for (const [n, until] of this.used) if (until < now) this.used.delete(n);
     if (this.used.has(nonce)) return "het bewijs van goedkeuring is al gebruikt";
     this.used.set(nonce, Number(tot));
@@ -51,14 +52,16 @@ export class Bewijzen {
 
 /** Everything that decides what arrives where, as it is right now. */
 export type Vertrek = {
+  /** The linked account it leaves from. */
+  vanaf: string | null;
   chat: string;
   naam: string;
   nummer: string | null;
   /** The other members of a group, null for a person. */
-  leden: { jids: string[]; namen: string[] } | null;
+  leden: { wie: string[]; namen: string[] } | null;
   tekst: string;
-  /** The message this replies to: what WhatsApp gets as the quote. */
-  antwoord: { id: string; van: string; tekst: string; bericht: Uint8Array } | null;
+  /** The message this replies to: what WhatsApp gets as the quote, and its text now if it was edited since. */
+  antwoord: { id: string; van: string; tekst: string; bericht: Uint8Array; bewerkt: string | null } | null;
   bijlage: Fetched | null;
   /** The next messages to this chat that need no new question, until (unix seconds). */
   daarna: { aantal: number; tot: number } | null;
@@ -69,12 +72,13 @@ export function vingerafdruk(v: Vertrek): string {
   return sha256(
     JSON.stringify({
       soort: "whatsapp-versturen-1",
+      vanaf: v.vanaf,
       chat: v.chat,
       naam: v.naam,
       nummer: v.nummer,
-      leden: v.leden && [...v.leden.jids].sort(),
+      leden: v.leden && [...v.leden.wie].sort(),
       tekst: v.tekst,
-      antwoord: v.antwoord && { id: v.antwoord.id, van: v.antwoord.van, bericht: sha256(Buffer.from(v.antwoord.bericht)) },
+      antwoord: v.antwoord && { id: v.antwoord.id, van: v.antwoord.van, bericht: sha256(Buffer.from(v.antwoord.bericht)), bewerkt: v.antwoord.bewerkt },
       bijlage: v.bijlage && {
         inhoud: sha256(v.bijlage.data),
         naam: v.bijlage.name,
@@ -114,6 +118,19 @@ const MAX_KORT = 90;
 const MAX_CITAAT = 500;
 const MAX_LEDEN = 40;
 
+/** Who it goes to. A name is chosen by someone else, so the real address is always next to it. */
+export function ontvanger(v: Vertrek, ruimte = 60): string {
+  const adres = v.nummer ?? v.chat;
+  const naam = eenRegel(v.naam);
+  return naam === adres ? adres : `${kort(naam, ruimte)} (${adres})`;
+}
+
+/** Someone else's text, shortened with a note of how much is not shown. */
+function ingekort(s: string): string {
+  const extra = s.length - MAX_CITAAT;
+  return extra > 0 ? `${s.slice(0, MAX_CITAAT).replace(/[\ud800-\udbff]$/, "")}… (nog ${extra} tekens, hier niet getoond)` : s;
+}
+
 type Deel =
   | { soort: "let"; tekst: string }
   | { soort: "velden"; items: [string, string][] }
@@ -121,19 +138,18 @@ type Deel =
   | { soort: "bestanden"; items: string[] };
 
 /** The answer of akkoord_voorbeeld. foto: the small version, null when it cannot be shown or there is none. */
-export function kaart(v: Vertrek, eigenNummer: string | null, foto: string | null) {
+export function kaart(v: Vertrek, foto: { url: string; beweegt: boolean } | null) {
   const naam = kort(eenRegel(v.naam), 60);
-  // A name is chosen by someone else, so the real address is always next to it.
   const adres = v.nummer ?? v.chat;
-  const anderen = v.leden?.jids.length ?? 0;
+  const anderen = v.leden?.wie.length ?? 0;
   const bij = v.bijlage;
   const als = bij ? SOORT[sendAs(bij.soort)] : null;
   const bestand = bij ? `${kort(eenRegel(bij.name), 120)}, ${grootte(bij.data.length)}` : null;
   const daarna = v.daarna
-    ? `Daarna ${v.daarna.aantal === 1 ? "mag nog 1 bericht" : `mogen nog ${v.daarna.aantal} berichten`} ${v.leden ? "naar de groep" : "naar"} ${naam} (${adres}) zonder nieuwe vraag, tot ${moment(v.daarna.tot)}.`
+    ? `Daarna ${v.daarna.aantal === 1 ? "mag nog 1 bericht" : `mogen nog ${v.daarna.aantal} berichten`} ${v.leden ? "naar de groep" : "naar"} ${ontvanger(v, 60)} zonder nieuwe vraag, tot ${moment(v.daarna.tot)}.`
     : null;
 
-  const staart = ` (${adres})${als ? `, met ${als}` : ""}${v.daarna ? `, +${v.daarna.aantal} zonder vraag` : ""}`;
+  const staart = `${als ? `, met ${als}` : ""}${v.daarna ? `, +${v.daarna.aantal} zonder vraag` : ""}`;
   const kop = v.leden ? "Groep " : "Appje aan ";
 
   const delen: Deel[] = [];
@@ -144,25 +160,27 @@ export function kaart(v: Vertrek, eigenNummer: string | null, foto: string | nul
     delen.push({ soort: "velden", items: [[`Andere leden (${anderen})`, `${namen.join("\n")}${over ? `\nen nog ${over} ${over === 1 ? "ander" : "anderen"}, hier niet getoond` : ""}`]] });
   }
   if (als === "foto" && !foto) delen.push({ soort: "let", tekst: "De foto kan hier niet worden getoond. Bekijk het bestand zelf voordat je ja zegt." });
-  const citaat = v.antwoord?.tekst ?? "";
-  const extra = citaat.length - MAX_CITAAT;
+  if (foto?.beweegt) delen.push({ soort: "let", tekst: "Deze afbeelding beweegt. Hier zie je alleen het eerste beeld." });
+  if (v.antwoord && v.antwoord.bewerkt !== null) {
+    delen.push({ soort: "let", tekst: `Het bericht waarop je antwoordt is later bewerkt. Het citaat toont de eerste versie, nu staat er: ${ingekort(v.antwoord.bewerkt)}` });
+  }
   delen.push({
     soort: "bericht",
-    naam,
+    naam: naam === adres ? "Geen naam bekend" : naam,
     nr: adres,
     tekst: v.tekst,
-    ...(v.antwoord ? { citaat: `${kort(eenRegel(v.antwoord.van), 60)}: ${extra > 0 ? `${citaat.slice(0, MAX_CITAAT).replace(/[\ud800-\udbff]$/, "")}… (nog ${extra} tekens, hier niet getoond)` : citaat}` } : {}),
-    ...(als === "foto" ? { fotoNaam: bestand!, ...(foto ? { foto } : {}) } : {}),
+    ...(v.antwoord ? { citaat: `${kort(eenRegel(v.antwoord.van), 60)}: ${ingekort(v.antwoord.tekst)}` } : {}),
+    ...(als === "foto" ? { fotoNaam: bestand!, ...(foto ? { foto: foto.url } : {}) } : {}),
   });
-  if (bij && als !== "foto") delen.push({ soort: "bestanden", items: [`${bestand} (${als})`] });
+  if (bij && als !== "foto") delen.push({ soort: "bestanden", items: [`${bestand} (${als}, de inhoud is hier niet te zien)`] });
 
   return {
     ok: true as const,
     soort: "versturen" as const,
     vrij: false,
     titel: `${v.antwoord ? "WhatsApp-antwoord" : "WhatsApp"} versturen${v.leden ? " in een groep" : ""}`,
-    onder: eigenNummer ? `Vanaf je eigen nummer ${eigenNummer}` : "Vanaf je eigen nummer",
-    kort: `${kop}${kort(naam, MAX_KORT - kop.length - staart.length)}${staart}`,
+    onder: v.vanaf ? `Vanaf je eigen nummer +${v.vanaf.split("@")[0]}` : "Vanaf je eigen nummer",
+    kort: `${kop}${ontvanger(v, MAX_KORT - kop.length - staart.length - adres.length - 3)}${staart}`,
     delen,
     vingerafdruk: vingerafdruk(v),
   };
@@ -178,7 +196,7 @@ export function leesOpdracht<T extends z.ZodRawShape>(opdracht: string, velden: 
   } catch {
     throw new Error("de opdracht is geen geldige JSON");
   }
-  const p = z.strictObject({ actie: z.literal("versturen"), gegevens: z.strictObject(velden) }).safeParse(json);
+  const p = z.strictObject({ actie: z.literal("versturen"), gegevens: z.strictObject(velden) }).safeParse(json, { error: z.locales.nl().localeError });
   if (!p.success) {
     const i = p.error.issues[0]!;
     if (i.path[0] === "actie") throw new Error("deze server kent alleen de actie versturen");
@@ -186,6 +204,9 @@ export function leesOpdracht<T extends z.ZodRawShape>(opdracht: string, velden: 
   }
   return p.data.gegevens as z.infer<z.ZodObject<T>>;
 }
+
+/** The action no longer passes the checks. It did when the card was made, so something changed. */
+export class Afgekeurd extends Error {}
 
 export class TeLaat extends Error {}
 

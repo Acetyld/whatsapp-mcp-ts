@@ -3,6 +3,7 @@ import makeWASocket, {
   defaultReconnectPolicy,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  getBinaryNodeChild,
   isJidGroup,
   isLidUser,
   isPnUser,
@@ -14,6 +15,7 @@ import makeWASocket, {
   WAMessageStubType,
   type AnyMessageContent,
   type BaileysEventMap,
+  type BinaryNode,
   type GroupMetadata,
   type WAMessage,
   type WASocket,
@@ -904,14 +906,17 @@ export class WhatsApp {
   /**
    * WhatsApp's own answer to a message. Baileys returns as soon as the message is on the line, and a
    * refusal (error in the ack) only comes after that. Start watching before sending: the answer can be quick.
+   * Only a 4xx is a refusal. With any other error (a fault at WhatsApp) it is not certain what happened.
    */
-  watchAcks(): { answer: (id: string, waitMs: number) => Promise<"aangenomen" | "geweigerd" | "geen">; stop: () => void } {
+  watchAcks(): { answer: (id: string, waitMs: number) => Promise<"aangenomen" | "geweigerd" | "onzeker">; stop: () => void } {
     const ws = this.ensureConnected().ws;
-    const seen = new Map<string, "aangenomen" | "geweigerd">();
+    const seen = new Map<string, "aangenomen" | "geweigerd" | "onzeker">();
     let wake: (() => void) | null = null;
-    const onAck = (node: { attrs: { id?: string; error?: string } }) => {
+    const onAck = (node: BinaryNode) => {
       if (!node.attrs.id) return;
-      seen.set(node.attrs.id, node.attrs.error ? "geweigerd" : "aangenomen");
+      const child = getBinaryNodeChild(node, "error");
+      const code = node.attrs.error ?? (child ? (child.attrs.code ?? "") : null);
+      seen.set(node.attrs.id, code === null ? "aangenomen" : /^4\d\d$/.test(code) ? "geweigerd" : "onzeker");
       wake?.();
     };
     ws.on("CB:ack,class:message", onAck);
@@ -924,7 +929,7 @@ export class WhatsApp {
             wake = () => (clearTimeout(t), done());
           });
         }
-        return seen.get(id) ?? "geen";
+        return seen.get(id) ?? "onzeker";
       },
       stop: () => void ws.off("CB:ack,class:message", onAck),
     };

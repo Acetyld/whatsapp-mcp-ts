@@ -152,7 +152,7 @@ export class Approvals {
   }
 
   finish(id: string, result: { sentId: string } | { error: string; unknown?: boolean; messageId?: string }): Proposal {
-    // messageId: it left under this id, but how it ended is not certain (or WhatsApp refused it).
+    // messageId: it left under this id, but how it ended is not certain.
     if ("sentId" in result) {
       this.db.prepare("UPDATE proposals SET status = 'verstuurd', sent_id = ? WHERE id = ?").run(result.sentId, id);
     } else {

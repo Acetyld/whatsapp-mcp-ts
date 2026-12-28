@@ -12,8 +12,8 @@ function isPhoto(b: Buffer): boolean {
   return head.startsWith("\xff\xd8\xff") || head.startsWith("\x89PNG\r\n\x1a\n") || head.startsWith("GIF8") || (head.startsWith("RIFF") && head.endsWith("WEBP"));
 }
 
-/** The photo as a JPEG data URL, or null when it cannot be shown. */
-export async function kleineFoto(data: Buffer): Promise<string | null> {
+/** The photo as a JPEG data URL, or null when it cannot be shown. Of an animation only the first frame. */
+export async function kleineFoto(data: Buffer): Promise<{ url: string; beweegt: boolean } | null> {
   if (!isPhoto(data)) return null;
   try {
     // Installed under its own name on purpose: Baileys looks for "sharp" and would then send its own
@@ -21,6 +21,7 @@ export async function kleineFoto(data: Buffer): Promise<string | null> {
     const { default: sharp } = await import("sharp-voorbeeld");
     sharp.cache(false);
     sharp.concurrency(1);
+    const beweegt = ((await sharp(data).metadata()).pages ?? 1) > 1;
     for (const [size, quality] of [[1000, 75], [800, 65], [600, 55], [400, 50]] as const) {
       const out = await sharp(data, { limitInputPixels: 100_000_000 })
         .rotate()
@@ -29,7 +30,7 @@ export async function kleineFoto(data: Buffer): Promise<string | null> {
         .jpeg({ quality })
         .timeout({ seconds: 15 })
         .toBuffer();
-      if (out.length <= MAX_BYTES) return `data:image/jpeg;base64,${out.toString("base64")}`;
+      if (out.length <= MAX_BYTES) return { url: `data:image/jpeg;base64,${out.toString("base64")}`, beweegt };
     }
   } catch {
     /* damaged or too large: the card says it cannot be shown */
