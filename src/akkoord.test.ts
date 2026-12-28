@@ -129,7 +129,7 @@ async function setup(opts: { cfg?: Partial<Config>; ack?: Ack; send?: () => Prom
     const r = await raw("akkoord_voorbeeld", { opdracht: o });
     assert.equal(r.json?.ok, true, r.text);
     const p = Voorbeeld.strict().parse(r.json);
-    assert.ok(r.text.length < 400_000, "a card is at most 400 kB");
+    assert.ok(Buffer.byteLength(r.text) < 200_000, "a card is at most 200 kB, T3 shows nothing of a larger one");
     return p;
   };
   const weiger = async (o: string): Promise<string> => {
@@ -584,6 +584,10 @@ test("a large photo is shown small, one that cannot be shown is named, and the o
   const b = v.delen.find((d) => d.soort === "bericht")!;
   assert.match(b.foto!, /^data:image\/jpeg;base64,/);
   assert.match(b.fotoNaam!, /^foto\.jpg, \d+,\d MB$/);
+  // At full size this one is about 185 kB: it fits the old card of 400 kB, but T3 would show nothing of it.
+  s.files.up_foto0002 = { name: "druk.png", soort: "png", mime: "image/png", body: await sharp({ create: { width: 1000, height: 1000, channels: 3, background: "white", noise: { type: "gaussian", mean: 128, sigma: 16 } } }).png().toBuffer() };
+  const druk = (await s.voorbeeld(s.opdracht({ upload_id: "up_foto0002", bijlage_naam: "druk.png", tekst: "" }))).delen.find((d) => d.soort === "bericht")!;
+  assert.match(druk.foto!, /^data:image\/jpeg;base64,/);
   assert.equal((await s.voer(o, v.vingerafdruk)).status, "gedaan");
   assert.ok((s.sent[0]!.content.image as Buffer).equals(body));
   const frame = (background: string) => sharp({ create: { width: 40, height: 40, channels: 3, background } }).png().toBuffer();
