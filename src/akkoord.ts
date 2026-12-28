@@ -155,7 +155,7 @@ export function kaart(v: Vertrek, foto: { url: string; beweegt: boolean } | null
   const delen: Deel[] = [];
   if (daarna) delen.push({ soort: "let", tekst: daarna });
   if (v.leden) {
-    const namen = v.leden.namen.slice(0, MAX_LEDEN).map((n) => kort(eenRegel(n), 80));
+    const namen = v.leden.namen.slice(0, MAX_LEDEN);
     const over = v.leden.namen.length - namen.length;
     delen.push({ soort: "velden", items: [[`Andere leden (${anderen})`, `${namen.join("\n")}${over ? `\nen nog ${over} ${over === 1 ? "ander" : "anderen"}, hier niet getoond` : ""}`]] });
   }
@@ -188,6 +188,14 @@ export function kaart(v: Vertrek, foto: { url: string; beweegt: boolean } | null
 
 export type Uitkomst = { status: "gedaan" | "mislukt" | "gewijzigd" | "onbekend"; tekst: string };
 
+/** What is wrong with one field, in words the AI can pass on. */
+function uitleg(i: z.core.$ZodIssue): string {
+  if (i.code === "too_big") return i.origin === "string" ? `hoogstens ${i.maximum} tekens` : `hoogstens ${i.maximum}`;
+  if (i.code === "too_small") return i.origin === "string" ? `minstens ${i.minimum} ${i.minimum === 1 ? "teken" : "tekens"}` : `minstens ${i.minimum}`;
+  if (i.code === "unrecognized_keys") return `onbekend veld ${i.keys.join(", ")}`;
+  return "ontbreekt of heeft de verkeerde vorm";
+}
+
 /** One action as akkoord hands it over: {"actie": "versturen", "gegevens": {...}}. Unknown fields are refused. */
 export function leesOpdracht<T extends z.ZodRawShape>(opdracht: string, velden: T): z.infer<z.ZodObject<T>> {
   let json: unknown;
@@ -196,11 +204,11 @@ export function leesOpdracht<T extends z.ZodRawShape>(opdracht: string, velden: 
   } catch {
     throw new Error("de opdracht is geen geldige JSON");
   }
-  const p = z.strictObject({ actie: z.literal("versturen"), gegevens: z.strictObject(velden) }).safeParse(json, { error: z.locales.nl().localeError });
+  const p = z.strictObject({ actie: z.literal("versturen"), gegevens: z.strictObject(velden) }).safeParse(json);
   if (!p.success) {
     const i = p.error.issues[0]!;
     if (i.path[0] === "actie") throw new Error("deze server kent alleen de actie versturen");
-    throw new Error(`de gegevens kloppen niet (${i.path.slice(1).join(".") || "gegevens"}: ${i.message}). Gebruik precies de argumenten van versturen.`);
+    throw new Error(`de gegevens kloppen niet (${i.path.slice(1).join(".") || "gegevens"}: ${uitleg(i)}). Gebruik precies de argumenten van versturen.`);
   }
   return p.data.gegevens as z.infer<z.ZodObject<T>>;
 }

@@ -162,7 +162,7 @@ export function buildServer(deps: Deps): McpServer {
         messageId = sentId;
         const answer = await acks.answer(sentId, ACK_MS);
         if (answer === "geweigerd") {
-          queries.store.dropRefused(sentId);
+          wa.dropRefused(sentId);
           throw new Refused("WhatsApp weigerde het bericht");
         }
         if (answer === "onzeker") throw new Error("WhatsApp bevestigde het bericht niet");
@@ -353,16 +353,20 @@ export function buildServer(deps: Deps): McpServer {
 
     let leden: Vertrek["leden"] = null;
     if (t.group) {
+      // Only what WhatsApp itself says is the owner: a stored pair can be old, and would hide someone.
       const own = new Set([wa.me.jid, wa.me.lid]);
-      const others = t.group.participants.filter((p) => ![jidNormalizedUser(p.id), jidNormalizedUser(p.phoneNumber ?? ""), queries.store.canonical(p.id)].some((j) => own.has(j)));
-      leden = {
-        wie: others.map((p) => `${jidNormalizedUser(p.id)} ${jidNormalizedUser(p.phoneNumber ?? "")}`),
-        namen: others.map((p) => {
+      const others = t.group.participants
+        .filter((p) => !own.has(jidNormalizedUser(p.id)) && !own.has(jidNormalizedUser(p.phoneNumber ?? "")))
+        .map((p) => {
           // Not canonical(id, phoneNumber): that would store the pair.
           const who = queries.store.who(p.phoneNumber ? jidNormalizedUser(p.phoneNumber) : jidNormalizedUser(p.id))!;
-          return who.nummer === who.naam ? who.naam : `${who.naam} (${who.nummer ?? who.jid})`;
-        }),
-      };
+          const adres = who.nummer ?? who.jid;
+          return {
+            wie: `${jidNormalizedUser(p.id)} ${jidNormalizedUser(p.phoneNumber ?? "")} ${adres}`,
+            naam: adres === who.naam ? adres : `${kort(eenRegel(who.naam), 40)} (${adres})`,
+          };
+        });
+      leden = { wie: others.map((o) => o.wie), namen: others.map((o) => o.naam) };
     }
     return {
       args,

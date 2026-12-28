@@ -21,7 +21,9 @@ export async function kleineFoto(data: Buffer): Promise<{ url: string; beweegt: 
     const { default: sharp } = await import("sharp-voorbeeld");
     sharp.cache(false);
     sharp.concurrency(1);
-    const beweegt = ((await sharp(data).metadata()).pages ?? 1) > 1;
+    // The library does not see that a PNG moves: that is in an acTL block before the first image data.
+    const apng = data.subarray(0, Math.max(0, data.indexOf("IDAT"))).includes("acTL");
+    const beweegt = apng || ((await sharp(data).metadata()).pages ?? 1) > 1;
     for (const [size, quality] of [[1000, 75], [800, 65], [600, 55], [400, 50]] as const) {
       const out = await sharp(data, { limitInputPixels: 100_000_000 })
         .rotate()

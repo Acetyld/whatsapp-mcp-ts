@@ -115,6 +115,8 @@ export class WhatsApp {
     reject: (err: Error) => void;
     requested: boolean;
   } | null = null;
+  /** Messages of our own that WhatsApp refused: Baileys can still hand them over as sent afterwards. */
+  private refused = new Set<string>();
   private groupFetches = new Map<string, Promise<GroupMetadata | null>>();
   private registered = false;
   private lastQrAt = 0;
@@ -550,6 +552,7 @@ export class WhatsApp {
   onMessages(messages: WAMessage[], type: string): void {
     let stored = 0;
     for (const msg of messages) {
+      if (msg.key?.fromMe && msg.key.id && this.refused.has(msg.key.id)) continue;
       try {
         const p = parseMessage(msg);
         this.trackUnreadable(msg);
@@ -901,6 +904,12 @@ export class WhatsApp {
     this.onMessages([sent], "sent");
     void this.goUnavailable();
     return sent.key.id;
+  }
+
+  /** A message WhatsApp refused was stored when it left, but it is not in the chat. */
+  dropRefused(id: string): void {
+    this.refused.add(id);
+    this.st.dropRefused(id);
   }
 
   /**

@@ -8,6 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { WAMessage, WASocket } from "baileys";
 import { EventEmitter } from "node:events";
 import pino from "pino";
+import { makeLogger } from "./log.ts";
 import sharp from "sharp-voorbeeld";
 import { Bewijzen, eenRegel, kort } from "./akkoord.ts";
 import { Approvals } from "./approvals.ts";
@@ -440,6 +441,8 @@ test("a fault at WhatsApp is onbekend, and a refused message is not kept as sent
     const s = await setup({ ack });
     const o = s.opdracht();
     await s.voer(o, (await s.voorbeeld(o)).vingerafdruk);
+    // Baileys hands over our own message once more, and that can be after the refusal.
+    s.wa.onMessages([msg({ id: "OUT1", chat: PN, fromMe: true, message: { conversation: "Hoi Jan" } })], "append");
     return (await s.raw("berichten", { chat: PN })).json.berichten.length;
   };
   assert.equal(await berichten("ja"), 1);
@@ -502,15 +505,16 @@ test("the checks of versturen hold for a preview too", async () => {
     [{ naam: "Karin" }, /naam klopt niet/],
     [{ aan: "31699999999", naam: "x" }, /niet op WhatsApp/],
     [{ tekst: "  " }, /tekst of een upload_id/],
-    [{ tekst: "x".repeat(4097) }, /tekst/],
-    [{ en_daarna: 11 }, /en_daarna: Te groot/],
+    [{ tekst: "x".repeat(4097) }, /\(tekst: hoogstens 4096 tekens\)/],
+    [{ en_daarna: 11 }, /\(en_daarna: hoogstens 10\)/],
+    [{ aan: 31612345678 }, /\(aan: ontbreekt of heeft de verkeerde vorm\)/],
     [{ citeer_bericht_id: "OTHER" }, /andere chat/],
     [{ citeer_bericht_id: "NOPE" }, /niet gevonden/],
     [{ upload_id: "up_factuur1" }, /bijlage_naam/],
     [{ upload_id: "up_factuur1", bijlage_naam: "iets.pdf" }, /bijlage klopt niet/],
     [{ upload_id: "up_weg00001", bijlage_naam: "weg.pdf" }, /bestaat niet of is verlopen/],
     [{ upload_id: "up_geluid01", bijlage_naam: "memo.m4a" }, /zonder bijschrift/],
-    [{ stil: true }, /gegevens kloppen niet/],
+    [{ stil: true }, /onbekend veld stil/],
   ];
   for (const [g, why] of no) assert.match(await s.weiger(s.opdracht(g)), why);
   assert.match(await s.weiger("nee"), /geen geldige JSON/);
@@ -532,10 +536,20 @@ test("a group: members on the card, and the group id next to the name", async ()
   assert.deepEqual(v.delen[0], { soort: "velden", items: [["Andere leden (2)", "Ann (+31611111111)\n+31622222222"]] });
   assert.equal((await s.voer(o, v.vingerafdruk)).status, "gedaan");
   // Members under a LID: always with an address, and the owner is not one of the others.
-  s.store.addLidMapping("999999999999@lid", ME);
+  s.wa.me = { ...s.wa.me, lid: "999999999999@lid" };
   s.world.members = [{ id: "999999999999@lid" }, { id: "111111111111@lid" }];
   const lid = (await s.voorbeeld(o)).delen[0]!;
   assert.deepEqual(lid.soort === "velden" && lid.items, [["Andere leden (1)", "onbekend (111111111111@lid)"]]);
+  // A long name does not push the address off, and another stored number behind an id is a change.
+  s.store.upsertContacts([{ id: "111111111111@lid", name: "N".repeat(90) }]);
+  const mapped = await s.voorbeeld(o);
+  assert.ok(mapped.delen[0]!.soort === "velden" && mapped.delen[0]!.items[0]![1].endsWith("… (111111111111@lid)"));
+  s.store.addLidMapping("111111111111@lid", BOB);
+  assert.equal((await s.voer(o, mapped.vingerafdruk)).status, "gewijzigd");
+  // An old stored pair with the own number hides nobody.
+  s.store.addLidMapping("111111111111@lid", ME);
+  const stale = (await s.voorbeeld(o)).delen[0]!;
+  assert.ok(stale.soort === "velden" && stale.items[0]![0] === "Andere leden (1)");
   s.world.members = [{ id: ME }, ...Array.from({ length: 900 }, (_, i) => ({ id: `316${String(i + 1).padStart(8, "0")}@s.whatsapp.net` }))];
   const big = (await s.voorbeeld(o)).delen[0]!;
   assert.ok(big.soort === "velden" && big.items[0]![1].endsWith("\nen nog 860 anderen, hier niet getoond"));
@@ -577,6 +591,12 @@ test("a large photo is shown small, one that cannot be shown is named, and the o
   const gif = await s.voorbeeld(s.opdracht({ upload_id: "up_beweeg01", bijlage_naam: "dans.gif" }));
   assert.ok(gif.delen.some((d) => d.soort === "let" && /alleen het eerste beeld/.test(d.tekst)));
   assert.ok(!v.delen.some((d) => d.soort === "let"));
+  const png = await frame("red");
+  const at = png.indexOf("IDAT") - 4;
+  const actl = Buffer.from("000000086163544c0000000200000000f38d9370", "hex");
+  s.files.up_apng0001 = { name: "dans.png", soort: "png", mime: "image/png", body: Buffer.concat([png.subarray(0, at), actl, png.subarray(at)]) };
+  const apng = await s.voorbeeld(s.opdracht({ upload_id: "up_apng0001", bijlage_naam: "dans.png" }));
+  assert.ok(apng.delen.some((d) => d.soort === "let" && /alleen het eerste beeld/.test(d.tekst)));
   const broken = await s.voorbeeld(s.opdracht({ upload_id: "up_stuk0001", bijlage_naam: "stuk.jpg" }));
   assert.ok(broken.delen.some((d) => d.soort === "let" && /niet worden getoond/.test(d.tekst)));
   assert.equal(broken.delen.find((d) => d.soort === "bericht")!.foto, undefined);
@@ -643,4 +663,17 @@ test("settings: a mistake stops the server instead of leaving a way open", () =>
   assert.throws(() => akkoordConfig({ AKKOORD_SLEUTEL: "kort", AKKOORD_DOEL: "whatsapp" }), /32/);
   assert.throws(() => akkoordConfig({ AKKOORD_SLEUTEL: KEY }), /AKKOORD_DOEL/);
   assert.throws(() => akkoordConfig({ AKKOORD_ALLEEN: "ja" }), /AKKOORD_ALLEEN/);
+});
+
+test("what Baileys logs about a stanza carries no numbers", () => {
+  const lines: string[] = [];
+  const log = makeLogger("trace", new Writable({ write: (c, _e, cb) => (lines.push(String(c)), cb()) })).child({ class: "baileys" });
+  // The shapes Baileys 7.1.1 uses for a refused message, a stanza it cannot handle and its raw traffic.
+  log.warn({ msgId: "M1", from: PN }, "error 463");
+  log.warn({ attrs: { id: "M1", from: PN, participant: ANN, error: "479" } }, "received error in ack");
+  log.error({ node: `<message from='${PN}'/>`, error: new Error("x") }, "error in handling message");
+  log.trace({ xml: `<iq to='${GROUP}'/>`, msg: "xml send" });
+  assert.equal(lines.length, 4);
+  assert.doesNotMatch(lines.join(""), /316\d+|12036\d+/);
+  assert.match(lines[1]!, /"error":"479"/);
 });
