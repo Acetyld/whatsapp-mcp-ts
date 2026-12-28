@@ -39,6 +39,36 @@ messages freely, send only after the user said yes in the chat. Started as a for
 Read: `status`, `chats`, `berichten`, `zoek_berichten`, `bericht_context`, `zoek_contacten`, `groep_info`, `media_ophalen`.
 Changing a chat: `chat_afhandelen`. Pairing: `koppelen`. Sending: `stuur_bericht`, `akkoord_geven`, `akkoord_intrekken`, `akkoord_status`.
 
+## Approval through the akkoord service
+
+With `AKKOORD_SLEUTEL` set the server has two more tools, for the `akkoord` service on the gateway and not for an
+AI (keep them out of the client's allowlist). That service shows the user one card and asks him once. The
+agreement is `deploy/akkoord/CONTRACT.md` in the gateway repository; the code is `src/akkoord.ts`.
+
+- **`akkoord_voorbeeld`** takes one action (`{"actie": "versturen", "gegevens": {...}}`, the arguments of
+  `versturen`) and gives the card (chat, members of a group, text, quote, a small version of a photo) and a
+  fingerprint. It has a read path of its own: it asks WhatsApp whether the number exists or who is in the group,
+  and it sends, stores and marks nothing. A file stays in memory.
+- **`akkoord_uitvoeren`** needs a proof: an HMAC over the server name, the time, a nonce, the fingerprint and the
+  action. It works once and for two minutes at most. Everything is then read again, and any difference gives
+  `gewijzigd`: the chat, its name, the members, the text, the content, name and kind of the file, the quoted
+  message, `en_daarna` and its end. The send itself is the code of `versturen`, with the same limits and log.
+- **Outcome.** `gedaan` only after WhatsApp accepted the message (its ack, awaited for 30 seconds); a refusal is
+  `mislukt`. Any other error after the message was handed over is `onbekend`, and nothing is tried again. The older
+  tools do not wait for the ack.
+- **Restart.** Used proofs are kept in memory. For the first ten seconds after a start new proofs are refused too, so
+  that one from before the start can never count twice.
+- **`AKKOORD_ALLEEN=true`** shuts `versturen`, `stuur_bericht` and `akkoord_geven`. `versturen_vrij`,
+  `versturen_met_tegoed` and `chat_afhandelen` stay as they are.
+- **Photos** are made smaller with sharp, installed as `sharp-voorbeeld`: under its own name Baileys would find it and
+  start to send thumbnails along.
+
+| Variable | Default | |
+|---|---|---|
+| `AKKOORD_SLEUTEL` | (off) | Key shared with the akkoord service, 32+ characters, only for this server |
+| `AKKOORD_DOEL` | | Name of this server in the proof (`whatsapp`), required with a key |
+| `AKKOORD_ALLEEN` | `false` | `true` shuts the older ways that ask for approval |
+
 ## Marking a chat as handled
 
 `chat_afhandelen(chat, laatste_bericht_id, terugdraaien?)` marks one chat read and archives it. With

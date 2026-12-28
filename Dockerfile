@@ -14,7 +14,7 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
-RUN rm -f src/*.test.ts src/test-helpers.ts && mkdir -p /data && chown node:node /data
+RUN rm -f src/*.test.ts src/test-*.ts && mkdir -p /data && chown node:node /data
 USER node
 VOLUME ["/data"]
 EXPOSE 47830

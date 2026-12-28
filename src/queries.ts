@@ -34,7 +34,7 @@ export function parseTime(input: string | undefined | null): number | null {
   return Math.floor((guess - offset) / 1000);
 }
 
-const KIND_LABEL: Record<string, string> = {
+export const KIND_LABEL: Record<string, string> = {
   image: "[foto]",
   video: "[video]",
   gif: "[gif]",

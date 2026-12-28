@@ -731,10 +731,22 @@ export class WhatsApp {
 
   /** Check a recipient before a proposal is made. Returns the jid to send to. */
   async checkRecipient(jid: string): Promise<string> {
+    return (await this.findRecipient(jid, () => this.groupMetadata(jid))).jid;
+  }
+
+  /** The same check for akkoord_voorbeeld: a group is always asked for anew, and nothing is stored. */
+  async lookUpRecipient(jid: string): Promise<{ jid: string; group: GroupMetadata | null }> {
+    return this.findRecipient(jid, () => this.ensureConnected().groupMetadata(jid).catch(() => null));
+  }
+
+  private async findRecipient(
+    jid: string,
+    fetchGroup: () => Promise<GroupMetadata | null>,
+  ): Promise<{ jid: string; group: GroupMetadata | null }> {
     if (!isSendableJid(jid)) throw new Error(`ongeldige ontvanger ${jid}`);
     const sock = this.ensureConnected();
     if (isJidGroup(jid)) {
-      const meta = await this.groupMetadata(jid);
+      const meta = await fetchGroup();
       if (!meta) throw new Error("groep niet gevonden of je bent geen lid");
       if (meta.announce) {
         const mine = new Set([this.me.jid, this.me.lid].filter(Boolean));
@@ -743,15 +755,15 @@ export class WhatsApp {
         );
         if (!meAdmin) throw new Error("in deze groep mogen alleen beheerders berichten sturen");
       }
-      return jid;
+      return { jid, group: meta };
     }
     if (isPnUser(jid)) {
       const res = await sock.onWhatsApp(jid.split("@")[0]!);
       const hit = res?.find((r) => r.exists);
       if (!hit) throw new Error("dit nummer staat niet op WhatsApp");
-      return jidNormalizedUser(hit.jid);
+      return { jid: jidNormalizedUser(hit.jid), group: null };
     }
-    if (isLidUser(jid)) return jid;
+    if (isLidUser(jid)) return { jid, group: null };
     throw new Error(`ongeldige ontvanger ${jid}`);
   }
 
@@ -844,10 +856,15 @@ export class WhatsApp {
     return Boolean(this.sock?.authState?.creds?.accountSettings?.unarchiveChats);
   }
 
-  async sendText(jid: string, text: string, quotedId: string | null): Promise<string> {
+  /**
+   * onHandOver is called right before the message goes to Baileys: an error before that is certain not to
+   * have sent anything, an error after it is not.
+   */
+  async sendText(jid: string, text: string, quotedId: string | null, onHandOver?: () => void): Promise<string> {
     const sock = this.ensureConnected();
     const quoted = quotedId ? this.st.getWAMessage(quotedId) : null;
     if (quotedId && !quoted) throw new Error(`bericht ${quotedId} om te citeren niet gevonden`);
+    onHandOver?.();
     const sent = await sock.sendMessage(jid, { text }, quoted ? { quoted } : {});
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
     this.onMessages([sent], "sent");
@@ -861,6 +878,7 @@ export class WhatsApp {
     file: { buffer: Buffer; mime: string; soort: string; name: string },
     caption: string,
     quotedId: string | null,
+    onHandOver?: () => void,
   ): Promise<string> {
     const sock = this.ensureConnected();
     const quoted = quotedId ? this.st.getWAMessage(quotedId) : null;
@@ -875,11 +893,41 @@ export class WhatsApp {
           : as === "audio"
             ? { audio: file.buffer, mimetype: file.mime }
             : { document: file.buffer, mimetype: file.mime, fileName: file.name, ...cap };
+    onHandOver?.();
     const sent = await sock.sendMessage(jid, content, quoted ? { quoted } : {});
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
     this.onMessages([sent], "sent");
     void this.goUnavailable();
     return sent.key.id;
+  }
+
+  /**
+   * WhatsApp's own answer to a message. Baileys returns as soon as the message is on the line, and a
+   * refusal (error in the ack) only comes after that. Start watching before sending: the answer can be quick.
+   */
+  watchAcks(): { answer: (id: string, waitMs: number) => Promise<"aangenomen" | "geweigerd" | "geen">; stop: () => void } {
+    const ws = this.ensureConnected().ws;
+    const seen = new Map<string, "aangenomen" | "geweigerd">();
+    let wake: (() => void) | null = null;
+    const onAck = (node: { attrs: { id?: string; error?: string } }) => {
+      if (!node.attrs.id) return;
+      seen.set(node.attrs.id, node.attrs.error ? "geweigerd" : "aangenomen");
+      wake?.();
+    };
+    ws.on("CB:ack,class:message", onAck);
+    return {
+      answer: async (id, waitMs) => {
+        const until = Date.now() + waitMs;
+        while (!seen.has(id) && Date.now() < until) {
+          await new Promise<void>((done) => {
+            const t = setTimeout(done, until - Date.now());
+            wake = () => (clearTimeout(t), done());
+          });
+        }
+        return seen.get(id) ?? "geen";
+      },
+      stop: () => void ws.off("CB:ack,class:message", onAck),
+    };
   }
 
   async stop(): Promise<void> {

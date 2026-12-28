@@ -23,6 +23,9 @@ export type Outgoing = {
   sha256: string;
 };
 
+/** An upload in memory, not kept anywhere. sha256 is what the upload service says. */
+export type Fetched = Omit<Outgoing, "file"> & { data: Buffer };
+
 /** How WhatsApp gets the file: as a photo, a video, an audio file or a document. */
 export function sendAs(soort: string): "image" | "video" | "audio" | "document" {
   if (["jpg", "png", "webp", "gif"].includes(soort)) return "image";
@@ -69,6 +72,15 @@ export class Uploads {
 
   /** Fetches upload `id` and keeps it for a proposal. Throws with a text the client can act on. */
   async take(id: string): Promise<Outgoing> {
+    const { data, ...rest } = await this.fetch(id);
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const file = `${randomBytes(8).toString("hex")}.bin`;
+    writeFileSync(path.join(this.dir, file), fileSeal(this.key, data), { mode: 0o600 });
+    return { ...rest, file };
+  }
+
+  /** Fetches upload `id` into memory only. Asking twice is fine: the upload service keeps it for an hour. */
+  async fetch(id: string): Promise<Fetched> {
     const clean = id.trim();
     if (!/^up_[A-Za-z0-9_-]{6,32}$/.test(clean)) throw new Error(`${clean} is geen upload_id: dat begint met up_ en komt uit uploads.link_maken`);
     if (!this.enabled) throw new Error("deze server heeft geen uploaddienst (WA_UPLOADS_URL en WA_UPLOADS_TOKEN ontbreken)");
@@ -92,12 +104,9 @@ export class Uploads {
     const name = decodeURIComponent(res.headers.get("x-upload-naam") ?? "").trim();
     const soort = (res.headers.get("x-upload-soort") ?? "").trim();
     if (!name || !soort) throw new Error("de uploaddienst gaf geen naam of soort mee");
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const file = `${randomBytes(8).toString("hex")}.bin`;
-    writeFileSync(path.join(this.dir, file), fileSeal(this.key, buf), { mode: 0o600 });
     return {
       upload_id: clean,
-      file,
+      data: buf,
       name,
       mime: mimeFor(name, res.headers.get("content-type") ?? "application/octet-stream"),
       soort,
