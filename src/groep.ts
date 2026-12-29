@@ -17,6 +17,7 @@ import {
   isPnUser,
   jidNormalizedUser,
   normalizeMessageContent,
+  WAMessageStubType,
   type BaileysEventMap,
   type GroupMetadata,
   type WAMessage,
@@ -122,7 +123,7 @@ export class Groep {
           if (!key.id || !this.vanDezelfde(key.id, key)) continue;
           const edited = update.message?.editedMessage?.message;
           if (edited) this.bewerk(key.id, describeContent(normalizeMessageContent(edited))?.text ?? null);
-          else if (update.message === null) this.trekIn(key.id);
+          else if (update.messageStubType === WAMessageStubType.REVOKE && update.message === null) this.trekIn(key.id);
         }
       } else if (event === "messages.delete") {
         const d = arg as BaileysEventMap["messages.delete"];
@@ -284,8 +285,10 @@ export class Groep {
       db.prepare("DELETE FROM groep_in WHERE binnen < ?").run(t - BEWAAR_ID_S);
       db.prepare("DELETE FROM groep_uit WHERE ts < ?").run(t - BEWAAR_ID_S);
       for (const b of this.berichten.values()) if (b.ts < t - BEWAAR_S) this.berichten.delete(b.id);
-      if (db.prepare("UPDATE groep_in SET status = 'opgegeven', verwerkt_op = ? WHERE status = 'open' AND binnen < ?").run(t, t - OPGEVEN_S).changes) {
-        await this.sein({ soort: "melding", id: `blijft_liggen-${t}`, poging: 1 });
+      // Given up only once the warning about it really left, so nothing disappears in silence.
+      const oud = "status = 'open' AND binnen < ?";
+      if (db.prepare(`SELECT 1 FROM groep_in WHERE ${oud}`).get(t - OPGEVEN_S) && (await this.sein({ soort: "melding", id: `blijft_liggen-${t}`, poging: 1 }))) {
+        db.prepare(`UPDATE groep_in SET status = 'opgegeven', verwerkt_op = ? WHERE ${oud}`).run(t, t - OPGEVEN_S);
       }
       const open = db.prepare("SELECT id, seinen, sein_op FROM groep_in WHERE status = 'open' ORDER BY binnen, ts").all() as { id: string; seinen: number; sein_op: number | null }[];
       if (!open.length) return;

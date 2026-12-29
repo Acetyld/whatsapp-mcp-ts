@@ -257,6 +257,30 @@ test("handled messages stop the signals; an open one comes back, slower, and end
   assert.equal(s.seen.length, n);
 });
 
+test("with the webhook down for days a message stays open until a warning got through", async (t) => {
+  const s = await setup(t);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  s.world.hook = 0;
+  s.komt("A1", "een");
+  await wait();
+  mock.timers.tick(2 * 86_400_000);
+  await s.groep.tik();
+  assert.equal((await s.tool("groep_lezen", { alleen_open: true })).json.berichten.length, 1);
+  s.world.hook = 200;
+  await s.groep.tik();
+  assert.deepEqual(s.seen.map((x) => x.soort), ["melding"]);
+  assert.equal((await s.tool("groep_lezen")).json.berichten[0].status, "opgegeven");
+});
+
+test("sixty a day in total, spread over threads and hours", async (t) => {
+  const s = await setup(t, { sendMaxPerHour: 500 });
+  const add = s.state.db.prepare("INSERT INTO groep_uit(id, ts, status, omgeving, thread) VALUES (?, ?, 'verstuurd', ?, ?)");
+  for (let i = 0; i < 59; i++) add.run(`U${i}`, now() - 7200, OMG, `thread-${i}-xxxx`);
+  assert.equal((await s.stuur("zestig")).fout, false);
+  assert.match((await s.stuur("eenenzestig")).text, /60 berichten per dag/);
+});
+
 test("a signal that fails is tried again on the next round, and the address is never logged", async (t) => {
   const s = await setup(t);
   s.world.hook = 0;
