@@ -33,7 +33,7 @@ const OMG = "285eaf94-37d4-435b-9096-069f622aa238";
 const DRAAD = "thread-aaaaaaaa";
 const DRAAD2 = "thread-bbbbbbbb";
 const now = () => Math.floor(Date.now() / 1000);
-const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms = 20) => new Promise<void>((r) => setTimeout(r, ms));
 
 class FakeWa extends WhatsApp {
   startedAt: number | null = null;
