@@ -40,11 +40,14 @@ export class Approvals {
   readonly store: Store;
   readonly ttlSeconds: number;
   readonly maxPerHour: number;
+  /** Messages that left another way and count for the same limit. */
+  private readonly ook: () => number;
 
-  constructor(store: Store, opts: { ttlMinutes: number; maxPerHour: number }) {
+  constructor(store: Store, opts: { ttlMinutes: number; maxPerHour: number; ook?: () => number }) {
     this.store = store;
     this.ttlSeconds = opts.ttlMinutes * 60;
     this.maxPerHour = opts.maxPerHour;
+    this.ook = opts.ook ?? (() => 0);
   }
 
   private get db() {
@@ -124,7 +127,7 @@ export class Approvals {
     const row = this.db
       .prepare("SELECT count(*) AS n FROM proposals WHERE status IN ('verstuurd', 'bezig', 'onbekend') AND decided_at > ?")
       .get(now() - 3600) as { n: number };
-    return row.n;
+    return row.n + this.ook();
   }
 
   /** Why nothing may be sent right now (too many in the last hour), or null. */

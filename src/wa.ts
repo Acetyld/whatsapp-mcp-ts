@@ -3,6 +3,7 @@ import makeWASocket, {
   defaultReconnectPolicy,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  generateMessageIDV2,
   getBinaryNodeChild,
   isJidGroup,
   isLidUser,
@@ -25,6 +26,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import { openAuthDb, type DB } from "./db.ts";
+import type { Groep } from "./groep.ts";
 import type { Logger } from "./log.ts";
 import type { MediaStore } from "./media.ts";
 import { describeContent, isUnreadable, parseMessage, toSeconds } from "./parse.ts";
@@ -106,6 +108,10 @@ export class WhatsApp {
   lastInboundAt: number | null = null;
   /** Downloads photos and voice messages (and transcribes the voice ones). Set by main.ts. */
   media: MediaStore | null = null;
+  /** The one group that works while the vault is locked. Set by the runtime when it is configured. */
+  groep: Groep | null = null;
+  /** What this server sent itself, by id with the time: tells it apart from what the user types on the phone. */
+  private verzonden = new Map<string, number>();
   /** Called each time the connection opens. Set by main.ts. */
   onOpen: (() => void) | null = null;
   private closeAuth: (() => void) | null = null;
@@ -229,9 +235,9 @@ export class WhatsApp {
       // re-send it as ours (Baileys advisory, fixed in 7.0.2 with this rule).
       getMessage: async (key) => {
         if (!key.id) return undefined;
-        return this.store?.getWAMessage(key.id, { fromMeOnly: true })?.message ?? undefined;
+        return (this.store?.getWAMessage(key.id, { fromMeOnly: true }) ?? this.groep?.eigenBericht(key.id))?.message ?? undefined;
       },
-      cachedGroupMetadata: async (jid) => this.store?.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined,
+      cachedGroupMetadata: async (jid) => this.groep?.ledenVoor(jid) ?? this.store?.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined,
     });
     this.sock = sock;
 
@@ -413,6 +419,8 @@ export class WhatsApp {
   ingest(event: string, arg: unknown, at: number = Math.floor(Date.now() / 1000)): unknown {
     const fn = this.handlers.get(event) as ((arg: unknown, at: number) => unknown) | undefined;
     if (!fn) return undefined;
+    // Before the choice between storing and sealing, and not in replay: once per event, open or locked.
+    this.groep?.zie(event, arg);
     if (this.store) return fn(arg, at);
     this.seal(event, arg, at);
     return undefined;
@@ -526,7 +534,7 @@ export class WhatsApp {
    * Keep the phone's notifications: WhatsApp sends them only while no linked device is active.
    * Baileys can still mark the account online with markOnlineOnConnect off (issue #2553).
    */
-  private async goUnavailable(): Promise<void> {
+  async goUnavailable(): Promise<void> {
     if (!this.cfg.presenceUnavailable || !this.sock) return;
     try {
       await this.sock.sendPresenceUpdate("unavailable");
@@ -861,6 +869,25 @@ export class WhatsApp {
     return Boolean(this.sock?.authState?.creds?.accountSettings?.unarchiveChats);
   }
 
+  /** The id is chosen before sending, because Baileys can hand the message back before sendMessage returns. */
+  private nieuwId(): string {
+    const id = generateMessageIDV2(this.me.jid ?? undefined);
+    const t = Date.now();
+    for (const [old, at] of this.verzonden) if (t - at > 86_400_000) this.verzonden.delete(old);
+    this.verzonden.set(id, t);
+    return id;
+  }
+
+  eigenVerzending(id: string): boolean {
+    return this.verzonden.has(id);
+  }
+
+  /** What left through this server in the last hour, whatever the way. */
+  verstuurdLaatsteUur(): number {
+    const since = Date.now() - 3_600_000;
+    return [...this.verzonden.values()].filter((at) => at > since).length + (this.groep?.verstuurdLaatsteUur() ?? 0);
+  }
+
   /**
    * onHandOver is called right before the message goes to Baileys: an error before that is certain not to
    * have sent anything, an error after it is not.
@@ -870,7 +897,7 @@ export class WhatsApp {
     const quoted = quotedId ? this.st.getWAMessage(quotedId) : null;
     if (quotedId && !quoted) throw new Error(`bericht ${quotedId} om te citeren niet gevonden`);
     onHandOver?.();
-    const sent = await sock.sendMessage(jid, { text }, quoted ? { quoted } : {});
+    const sent = await sock.sendMessage(jid, { text }, { messageId: this.nieuwId(), ...(quoted ? { quoted } : {}) });
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
     this.onMessages([sent], "sent");
     void this.goUnavailable();
@@ -899,7 +926,7 @@ export class WhatsApp {
             ? { audio: file.buffer, mimetype: file.mime }
             : { document: file.buffer, mimetype: file.mime, fileName: file.name, ...cap };
     onHandOver?.();
-    const sent = await sock.sendMessage(jid, content, quoted ? { quoted } : {});
+    const sent = await sock.sendMessage(jid, content, { messageId: this.nieuwId(), ...(quoted ? { quoted } : {}) });
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
     this.onMessages([sent], "sent");
     void this.goUnavailable();
@@ -908,8 +935,9 @@ export class WhatsApp {
 
   /** A message WhatsApp refused was stored when it left, but it is not in the chat. */
   dropRefused(id: string): void {
+    // Locked: it is in the sealed inbox, and the replay skips what is in this set.
     this.refused.add(id);
-    this.st.dropRefused(id);
+    this.store?.dropRefused(id);
   }
 
   /**

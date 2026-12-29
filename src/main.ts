@@ -62,6 +62,7 @@ httpServer = startHttp(
     vault: runtime.status(),
   }),
   runtime,
+  runtime.groep && { token: runtime.groep.g.token, makeServer: () => runtime.groep!.makeServer() },
 );
 
 process.on("SIGTERM", () => void shutdown(0, "SIGTERM"));

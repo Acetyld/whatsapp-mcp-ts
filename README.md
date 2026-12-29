@@ -166,6 +166,35 @@ phone sent the key. Design and limits: `src/vaultcrypto.ts`, `src/vault.ts`, `sr
 |---|---|---|
 | `WA_VAULT_HOURS` | `4` | How long the vault stays open after an unlock |
 
+## One group for the agents
+
+One WhatsApp group can stay open for agents while the vault is locked: `POST /groep/mcp`, with a token of
+its own that opens nothing else (`src/groep.ts`). It works without approval per message, so it is narrow:
+
+- Only the group in `WA_GROEP_JID`, and only while it holds the account owner and `WA_GROEP_PERSOON` and
+  nobody else. The members are checked before every send. No tool takes a recipient.
+- `groep_lezen` (at most 200 messages of 7 days, from memory), `groep_sturen` (text only, starts with a
+  robot sign, 5 an hour per thread, 20 an hour, 60 a day, and within `WA_SEND_MAX_PER_HOUR`) and
+  `groep_verwerkt` (what happened to an incoming message).
+- A new message of the other person posts `{soort, id, sleutel, tijd}` to the webhook, never its text.
+  `x-groep-handtekening: sha256=<hex>` is the HMAC of the body. `sleutel` is new for each repeat: a message
+  nobody handled comes back after 10 minutes, later hourly, and after a day ends in a `melding`. A
+  `melding` also comes when someone else is in the group.
+- The owner types `agents stop` in the group to stop all sending here and `agents start` to resume.
+- Texts are never written to disk by this part. `state.db` keeps ids, times and thread ids for 90 days.
+  What this does mean: the running, locked server can read this one group (it always received the messages,
+  now it also shows them to who has the token).
+
+All five or none, otherwise the server does not start:
+
+| Variable | Meaning |
+|---|---|
+| `WA_GROEP_JID` | The group (`...@g.us`) |
+| `WA_GROEP_PERSOON` | Phone number of the only other member, digits with country code |
+| `WA_GROEP_TOKEN` | Token for `/groep/mcp`, 32+ characters, not `WA_MCP_TOKEN` |
+| `WA_GROEP_WEBHOOK_URL` | https address that gets the signal (holds a token, never logged) |
+| `WA_GROEP_WEBHOOK_SECRET` | Key for the signature, 32+ characters |
+
 ## Development
 
 Node 22.18+ (runs the TypeScript directly).

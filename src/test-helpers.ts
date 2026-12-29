@@ -73,6 +73,7 @@ export function testConfig(over: Partial<Config> = {}): Config {
     vaultHours: 4,
     akkoord: null,
     akkoordAlleen: false,
+    groep: null,
     ...over,
   };
 }
