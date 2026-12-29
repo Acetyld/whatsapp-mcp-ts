@@ -962,6 +962,7 @@ export function buildServer(deps: Deps): McpServer {
         if ("error" in t) return fail(t.error);
         const why = await notFree(t.canonical);
         if (why) return fail(`${why} Er is niets verstuurd. ${askFirst}`);
+        if (wa.groep?.gestopt && t.canonical === wa.groep.g.jid) return fail('De gebruiker zette de agents stil met "agents stop" in deze groep. Er is niets verstuurd.');
         const sentNow = await sendChecked(t.canonical, { tekst, citeer_bericht_id, upload_id, bijlage_naam }, "vrijgegeven ontvanger (versturen_vrij)", "free send");
         if ("error" in sentNow) return fail(sentNow.error);
         return sentNow.result;

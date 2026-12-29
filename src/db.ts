@@ -251,6 +251,8 @@ export function openStateDb(dataDir: string): DB {
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
   db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
+  // What this server sent, by id and time only: for the hourly limit and to tell it from what the user typed.
+  db.exec("CREATE TABLE IF NOT EXISTS verzonden (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, geweigerd INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID");
   return db;
 }
 

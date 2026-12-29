@@ -300,6 +300,7 @@ export class Runtime {
         }
         this.replay(keys);
         this.groep?.vul(this.session!.store);
+        void this.groep?.tik(true);
       } else {
         wipe(keys.db, keys.media);
       }

@@ -62,8 +62,13 @@ async function setup(t: { after: (fn: () => void) => void }, over: Partial<Confi
   const lines: string[] = [];
   const log = pino({ level: "debug" }, new Writable({ write: (c, _e, cb) => (lines.push(String(c)), cb()) }));
   const world = {
-    members: [{ id: MY_LID, phoneNumber: ME }, { id: ANDER_LID, phoneNumber: ANDER }] as { id: string; phoneNumber?: string }[],
+    members: [{ id: MY_LID, phoneNumber: ME }, { id: ANDER_LID, phoneNumber: ANDER }] as { id: string; phoneNumber?: string; lid?: string }[],
     ack: "ja" as "ja" | "nee" | "stil" | "fout",
+    echo: "direct" as "direct" | "nooit",
+    announce: false,
+    /** Runs before an answer about the members or a signal, to change something halfway. */
+    bijLeden: null as null | (() => Promise<void> | void),
+    bijHook: null as null | (() => void),
     hook: 200,
     lookups: 0,
   };
@@ -73,6 +78,7 @@ async function setup(t: { after: (fn: () => void) => void }, over: Partial<Confi
     raw.push({ url: String(url), init });
     if (world.hook === 0) throw new Error(`connect failed ${HOOK}`);
     if (world.hook < 300) seen.push(JSON.parse(String(init.body)) as Seen);
+    world.bijHook?.();
     return new Response("ok", { status: world.hook });
   }) as typeof fetch);
   const state = State.open(base.dataDir);
@@ -86,13 +92,17 @@ async function setup(t: { after: (fn: () => void) => void }, over: Partial<Confi
     ws,
     async groupMetadata(jid: string) {
       world.lookups++;
-      return { id: jid, subject: "Agents", participants: world.members };
+      const participants = [...world.members];
+      const hook = world.bijLeden;
+      world.bijLeden = null;
+      await hook?.();
+      return { id: jid, subject: "Agents", announce: world.announce, participants };
     },
     async sendMessage(jid: string, c: { text: string }, o: { messageId: string; quoted?: never }) {
       if (world.ack === "fout") throw new Error("connection lost");
       sent.push({ jid, text: c.text, id: o.messageId, quoted: o.quoted });
       const m = msg({ id: o.messageId, chat: jid, fromMe: true, participant: MY_LID, ts: now(), message: { conversation: c.text } });
-      wa.ingest("messages.upsert", { type: "append", messages: [m] });
+      if (world.echo === "direct") wa.ingest("messages.upsert", { type: "append", messages: [m] });
       if (world.ack !== "stil") ws.emit("CB:ack,class:message", { tag: "ack", attrs: { id: o.messageId, from: jid, ...(world.ack === "nee" ? { error: "463" } : {}) } });
       return m;
     },
@@ -113,7 +123,30 @@ async function setup(t: { after: (fn: () => void) => void }, over: Partial<Confi
     const ch = rt.challenge("phone");
     return rt.unlock(ch.cid, answerChallenge(phone.privateKey, INFO.wrapPhone, ch));
   };
-  return { rt, wa, groep, world, seen, raw, sent, lines, cfg: base, state, komt, tool, stuur, unlock };
+  /** The same data and vault in a new process. */
+  const herstart = () => {
+    rt.close();
+    const stub = mock.method(globalThis, "fetch", (async () => new Response("ok")) as typeof fetch);
+    const state2 = State.open(base.dataDir);
+    const wa2 = new FakeWa(base, log, state2);
+    const rt2 = new Runtime({ cfg: base, log, state: state2, vault: Vault.load(base.dataDir), wa: wa2 });
+    stub.mock.restore();
+    wa2.me = wa.me;
+    wa2.sock = wa.sock;
+    wa2.state = "verbonden";
+    t.after(() => rt2.close());
+    return {
+      rt: rt2,
+      wa: wa2,
+      start: () => rt2.start(),
+      unlock: () => {
+        const ch = rt2.challenge("phone");
+        return rt2.unlock(ch.cid, answerChallenge(phone.privateKey, INFO.wrapPhone, ch));
+      },
+      tool: (name: string, args: Record<string, unknown> = {}) => call(() => rt2.groep!.makeServer(), name, args),
+    };
+  };
+  return { rt, wa, groep, world, seen, raw, sent, lines, cfg: base, state, komt, tool, stuur, unlock, herstart };
 }
 
 async function call(make: () => ReturnType<Runtime["makeServer"]>, name: string, args: Record<string, unknown>) {
@@ -400,8 +433,226 @@ test("WhatsApp's retry requests only ever get our own message back", async (t) =
   const s = await setup(t);
   s.komt("A1", "van sherin");
   const out = await s.stuur("van ons");
-  assert.equal(s.groep.eigenBericht("A1"), undefined);
-  assert.equal(s.groep.eigenBericht(out.json.bericht_id)?.message?.conversation, "🤖 van ons");
+  const id = out.json.bericht_id as string;
+  assert.equal(s.groep.eigenBericht({ id: "A1", remoteJid: GROUP }), undefined);
+  assert.equal(s.groep.eigenBericht({ id, remoteJid: PN }), undefined, "asked for in another chat");
+  assert.equal(s.groep.eigenBericht({ id, remoteJid: GROUP })?.message?.conversation, "🤖 van ons");
+});
+
+test("after a restart: no text from another chat, no transcription, and agents are still agents", async (t) => {
+  const s = await setup(t);
+  await s.unlock();
+  s.komt("A1", "origineel");
+  s.komt("S1", "", { message: { audioMessage: { mimetype: "audio/ogg", ptt: true, seconds: 3 } } as proto.IMessage });
+  await s.wa.sendText(GROUP, "via versturen_vrij", null);
+  s.wa.ingest("messages.update", [{ key: { id: "A1", remoteJid: PN, fromMe: false }, update: { message: { editedMessage: { message: { conversation: "privegeheim" } } } } }]);
+  s.wa.store!.db.prepare("UPDATE messages SET text = 'uitgesproken geheim' WHERE id = 'S1'").run();
+  const n = s.herstart();
+  await n.start();
+  assert.equal((await n.tool("groep_lezen")).json.berichten.length, 0);
+  await n.unlock();
+  n.rt.lock();
+  const r = await n.tool("groep_lezen");
+  assert.ok(!r.text.includes("privegeheim") && !r.text.includes("uitgesproken geheim"), r.text);
+  assert.deepEqual(r.json.berichten.map((b: { van: string; tekst: string | null }) => [b.van, b.tekst]).sort(), [["agent", "via versturen_vrij"], ["ander", "origineel"], ["ander", null]].sort());
+});
+
+test("the hourly limit and a cut-off send survive a restart", async (t) => {
+  const s = await setup(t, { sendMaxPerHour: 1 });
+  await s.wa.sendText(GROUP, "een", null).catch(() => {});
+  s.state.db.prepare("INSERT INTO groep_uit(id, ts, status, omgeving, thread) VALUES ('X', ?, 'bezig', ?, ?)").run(now(), OMG, DRAAD);
+  const n = s.herstart();
+  await n.start();
+  const r = await n.tool("groep_sturen", { tekst: "twee", omgeving: OMG, thread: DRAAD2 });
+  assert.match(r.text, /limiet per uur/);
+  assert.equal((n.wa.meta.db.prepare("SELECT status FROM groep_uit WHERE id = 'X'").get() as { status: string }).status, "onbekend");
+});
+
+test("the members are asked again for every send, and a late or outdated answer does not count", async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.stuur("een")).fout, false);
+  const voor = s.world.lookups;
+  // Nobody told us: only the fresh question can find out.
+  s.world.members.push({ id: VREEMD_LID, phoneNumber: VREEMD });
+  assert.ok((await s.stuur("twee")).fout);
+  assert.ok(s.world.lookups > voor);
+  s.world.members.pop();
+  assert.equal((await s.stuur("drie")).fout, false);
+  // Someone joins while the answer (without them) is on its way.
+  s.world.bijLeden = () => {
+    s.world.members.push({ id: VREEMD_LID, phoneNumber: VREEMD });
+    // The question that the event itself asks is slower than this one.
+    s.world.bijLeden = () => wait(50);
+    s.wa.ingest("group-participants.update", { id: GROUP, participants: [], action: "add" });
+  };
+  assert.ok((await s.stuur("vier")).fout);
+  await wait(60);
+  assert.equal(s.sent.length, 2);
+  // A slow old answer comes in after a newer one, without any event.
+  s.world.members.pop();
+  s.groep.ledenGewijzigd();
+  let los = () => {};
+  s.world.bijLeden = () => new Promise<void>((r) => (los = r));
+  const traag = s.stuur("vijf");
+  await wait();
+  s.world.members.push({ id: VREEMD_LID, phoneNumber: VREEMD });
+  assert.ok((await s.tool("groep_lezen")).fout);
+  los();
+  assert.ok((await traag).fout);
+  assert.equal(s.sent.length, 2);
+});
+
+test("after a lost connection the members are asked again before anything is shown", async (t) => {
+  const s = await setup(t);
+  s.komt("A1", "hoi");
+  await wait();
+  assert.equal((await s.tool("groep_lezen")).fout, false);
+  s.world.members.push({ id: VREEMD_LID, phoneNumber: VREEMD });
+  (s.wa as unknown as { onConnection(u: object): void }).onConnection({ connection: "close" });
+  assert.ok((await s.tool("groep_lezen")).fout);
+});
+
+test("member forms: number as id with a separate lid; both people have to be there; read-only still reads", async (t) => {
+  const s = await setup(t);
+  s.world.members = [{ id: ME, lid: MY_LID }, { id: ANDER, lid: ANDER_LID }];
+  s.komt("A1", "hoi", { participantAlt: undefined });
+  await wait();
+  assert.deepEqual(s.seen.map((x) => x.id), ["A1"]);
+  s.world.announce = true;
+  s.groep.ledenGewijzigd();
+  assert.equal((await s.tool("groep_lezen")).fout, false);
+  assert.match((await s.stuur("x")).text, /beheerders/);
+  s.world.announce = false;
+  s.world.members = [{ id: ANDER, lid: ANDER_LID }];
+  assert.ok((await s.stuur("x")).fout);
+  assert.equal(s.sent.length, 0);
+});
+
+test("an unknown sender: never quoted, never passed on, and the warning is repeated until it arrives", async (t) => {
+  const s = await setup(t);
+  s.world.hook = 0;
+  s.komt("V1", "geheim van een vreemde", { participant: VREEMD_LID, participantAlt: undefined });
+  assert.ok((await s.stuur("x", { citeer_bericht_id: "V1" })).fout);
+  for (let i = 0; i < 205; i++) s.komt(`D${i}`, "vol", { fromMe: true, participant: MY_LID, participantAlt: undefined });
+  await wait();
+  assert.equal(s.seen.length, 0);
+  s.world.hook = 200;
+  await s.groep.tik();
+  await s.groep.tik();
+  assert.deepEqual(s.seen.map((x) => [x.soort, x.id]), [["melding", "afzender-V1"]]);
+});
+
+test("no own event from Baileys: the message is still in the history; refused and handed over late: nowhere", async (t) => {
+  const s = await setup(t);
+  s.world.echo = "nooit";
+  const ok = await s.stuur("aangekomen");
+  s.world.ack = "nee";
+  await s.stuur("geweigerd");
+  const id = s.sent[1]!.id;
+  s.wa.ingest("messages.upsert", { type: "append", messages: [msg({ id, chat: GROUP, fromMe: true, participant: MY_LID, ts: now(), message: { conversation: "🤖 geweigerd" } })] });
+  assert.equal((await s.tool("groep_lezen")).json.berichten.length, 1);
+  const n = s.herstart();
+  await n.start();
+  await n.unlock();
+  assert.deepEqual(n.wa.store!.db.prepare("SELECT id FROM messages").all(), [{ id: ok.json.bericht_id }]);
+});
+
+test("without an answer from WhatsApp the reader shows onbekend, not a delivered message", async (t) => {
+  const s = await setup(t);
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  s.world.ack = "stil";
+  const p = s.groep.stuur({ tekst: "aangekomen?", omgeving: OMG, thread: DRAAD });
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+  mock.timers.tick(21_000);
+  assert.equal((await p).status, "onbekend");
+  mock.timers.reset();
+  assert.equal((await s.tool("groep_lezen")).json.berichten[0].status, "onbekend");
+});
+
+test("an edit is what gets quoted; a withdrawn message does not come back; a cleared chat is empty", async (t) => {
+  const s = await setup(t);
+  const key = { remoteJid: GROUP, participant: ANDER_LID, participantAlt: ANDER };
+  s.komt("A1", "oud");
+  s.wa.ingest("messages.update", [{ key: { id: "A1", ...key }, update: { message: { editedMessage: { message: { conversation: "nieuw" } } } } }]);
+  await s.stuur("x", { citeer_bericht_id: "A1" });
+  assert.equal((s.sent[0]!.quoted as unknown as { message: proto.IMessage }).message.conversation, "nieuw");
+  await s.tool("groep_verwerkt", { bericht_id: "A1", uitkomst: "niets_nodig" });
+  s.wa.ingest("messages.update", [{ key: { id: "A1", ...key }, update: { message: null, messageStubType: 1 } }]);
+  s.komt("A1", "oud", { type: "append" });
+  assert.ok(!(await s.tool("groep_lezen")).text.includes('"oud"'));
+  s.wa.ingest("messages.delete", { jid: GROUP, all: true });
+  assert.equal((await s.tool("groep_lezen")).json.berichten.length, 0);
+});
+
+test("withdrawn or handled while an earlier signal is under way: no signal for it", async (t) => {
+  const s = await setup(t);
+  s.world.hook = 500;
+  s.komt("A1", "een");
+  s.komt("A2", "twee");
+  s.komt("A3", "drie", { ts: now() - 100 });
+  await wait();
+  s.world.hook = 200;
+  s.world.bijHook = () => void s.groep.verwerkt({ bericht_id: "A2", uitkomst: "niets_nodig" });
+  await s.groep.tik();
+  assert.deepEqual(s.seen.map((x) => x.id), ["A1", "A3"], "in the order they came in");
+});
+
+test("a message that cannot be decrypted waits two minutes, and goes at once when it is readable", async (t) => {
+  const s = await setup(t);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  const onleesbaar = (id: string) =>
+    s.wa.ingest("messages.upsert", { type: "notify", messages: [{ ...msg({ id, chat: GROUP, participant: ANDER_LID, participantAlt: ANDER, ts: now(), message: null }), messageStubType: 2 }] });
+  onleesbaar("A1");
+  onleesbaar("A2");
+  await wait();
+  assert.equal(s.seen.length, 0);
+  s.komt("A1", "nu wel");
+  await wait();
+  assert.deepEqual(s.seen.map((x) => x.id), ["A1"]);
+  mock.timers.tick(121_000);
+  await s.groep.tik();
+  assert.deepEqual(s.seen.map((x) => x.id), ["A1", "A2"]);
+  assert.deepEqual((await s.tool("groep_lezen")).json.berichten.map((b: { soort: string }) => b.soort).sort(), ["onleesbaar", "text"]);
+});
+
+test("nothing due: WhatsApp is not asked for the members every minute", async (t) => {
+  const s = await setup(t);
+  s.komt("A1", "hoi");
+  await wait();
+  const n = s.world.lookups;
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  for (let i = 0; i < 8; i++) {
+    mock.timers.tick(61_000);
+    await s.groep.tik();
+  }
+  assert.equal(s.world.lookups, n);
+});
+
+test("back online: an open message from more than ten minutes ago gets a signal without waiting an hour", async (t) => {
+  const s = await setup(t);
+  s.komt("A1", "hoi");
+  await wait();
+  s.state.db.prepare("UPDATE groep_in SET seinen = 9, sein_op = sein_op - 700").run();
+  await s.groep.tik();
+  assert.equal(s.seen.length, 1);
+  s.groep.verbonden();
+  await wait();
+  assert.equal(s.seen.length, 2);
+});
+
+test("agents stop holds for versturen_vrij in this group too", async (t) => {
+  const s = await setup(t, { freePeople: [ANDER], freeGroups: [GROUP] });
+  await s.unlock();
+  s.wa.store!.upsertChat(GROUP, { name: "Agents" });
+  const vrij = () => call(() => s.rt.makeServer(), "versturen_vrij", { aan: GROUP, naam: "Agents", tekst: "hoi" });
+  assert.equal((await vrij()).fout, false, (await vrij()).text);
+  const n = s.sent.length;
+  s.komt("D1", "agents stop", { fromMe: true, participant: MY_LID, participantAlt: undefined });
+  assert.match((await vrij()).text, /agents stop/);
+  assert.equal(s.sent.length, n);
 });
 
 test("not connected is an error, never an empty list", async (t) => {

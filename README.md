@@ -179,9 +179,14 @@ its own that opens nothing else (`src/groep.ts`). It works without approval per 
 - A new message of the other person posts `{soort, id, sleutel, tijd}` to the webhook, never its text.
   `x-groep-handtekening: sha256=<hex>` is the HMAC of the body. `sleutel` is new for each repeat: a message
   nobody handled comes back after 10 minutes, later hourly, and after a day ends in a `melding`. A
-  `melding` also comes when someone else is in the group.
-- The owner types `agents stop` in the group to stop all sending here and `agents start` to resume.
-- Texts are never written to disk by this part. `state.db` keeps ids, times and thread ids for 90 days.
+  `melding` also comes when someone else is in the group. For a T3 webhook task: replay key `{{body.sleutel}}`,
+  coalesce key `{{body.soort}}`, so a `melding` never disappears into a `bericht`. The `id` of a `melding` starts
+  with `vreemd-` (someone else is in the group), `afzender-` (a message of someone who does not belong there) or
+  `blijft_liggen-` (messages nobody handled for a day).
+- The owner types `agents stop` in the group to stop `groep_sturen`, and `versturen_vrij` to this group, and
+  `agents start` to resume. What he approves himself still goes.
+- Texts are never written to disk by this part. `state.db` keeps ids, times and thread ids for 90 days,
+  and the ids and times of everything this server sent.
   What this does mean: the running, locked server can read this one group (it always received the messages,
   now it also shows them to who has the token).
 
