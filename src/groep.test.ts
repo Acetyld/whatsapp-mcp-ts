@@ -69,6 +69,10 @@ async function setup(t: { after: (fn: () => void) => void }, over: Partial<Confi
     /** Runs before an answer about the members or a signal, to change something halfway. */
     bijLeden: null as null | (() => Promise<void> | void),
     bijHook: null as null | (() => void),
+    /** While Baileys prepares the message, before it asks for the members. */
+    bijVersturen: null as null | (() => Promise<void> | void),
+    size: undefined as number | undefined,
+    leden: [] as (number | undefined)[],
     hook: 200,
     lookups: 0,
   };
@@ -96,10 +100,13 @@ async function setup(t: { after: (fn: () => void) => void }, over: Partial<Confi
       const hook = world.bijLeden;
       world.bijLeden = null;
       await hook?.();
-      return { id: jid, subject: "Agents", announce: world.announce, participants };
+      return { id: jid, subject: "Agents", announce: world.announce, participants, size: world.size };
     },
     async sendMessage(jid: string, c: { text: string }, o: { messageId: string; quoted?: never }) {
       if (world.ack === "fout") throw new Error("connection lost");
+      await world.bijVersturen?.();
+      // As relayMessage does it: halfway, and an error there means nothing leaves.
+      world.leden.push(rt.groep!.ledenVoor(jid)?.participants.length);
       sent.push({ jid, text: c.text, id: o.messageId, quoted: o.quoted });
       const m = msg({ id: o.messageId, chat: jid, fromMe: true, participant: MY_LID, ts: now(), message: { conversation: c.text } });
       if (world.echo === "direct") wa.ingest("messages.upsert", { type: "append", messages: [m] });
@@ -653,6 +660,154 @@ test("agents stop holds for versturen_vrij in this group too", async (t) => {
   s.komt("D1", "agents stop", { fromMe: true, participant: MY_LID, participantAlt: undefined });
   assert.match((await vrij()).text, /agents stop/);
   assert.equal(s.sent.length, n);
+});
+
+test("the members or the stop word change while a message is prepared: it does not leave", async (t) => {
+  const s = await setup(t);
+  await s.stuur("goed");
+  assert.deepEqual(s.world.leden, [2]);
+  s.world.bijVersturen = async () => {
+    s.world.members.push({ id: VREEMD_LID, phoneNumber: VREEMD });
+    s.wa.ingest("group-participants.update", { id: GROUP, participants: [], action: "add" });
+    await wait();
+  };
+  const r = await s.stuur("fout");
+  assert.ok(r.fout && /veranderden/.test(r.text), r.text);
+  assert.equal(s.groep.ledenVoor(GROUP), undefined, "a rejected list is never handed out, also not to another send");
+  s.world.members.pop();
+  s.groep.ledenGewijzigd();
+  s.world.bijVersturen = () => void s.komt("D1", "agents stop", { fromMe: true, participant: MY_LID, participantAlt: undefined });
+  assert.match((await s.stuur("fout")).text, /agents stop/);
+  assert.equal(s.sent.length, 1);
+});
+
+test("agents stop while versturen_vrij fetches its attachment: it does not leave", async (t) => {
+  const s = await setup(t, { freePeople: [ANDER], freeGroups: [GROUP], uploadsUrl: "http://uploads.test", uploadsToken: "geheim" });
+  const stub = mock.method(globalThis, "fetch", (async () => {
+    s.komt("D1", "agents stop", { fromMe: true, participant: MY_LID, participantAlt: undefined });
+    return new Response("%PDF-1.7 x", { headers: { "content-type": "application/pdf", "x-upload-naam": "a.pdf", "x-upload-soort": "pdf", "x-upload-sha256": "ab" } });
+  }) as typeof fetch);
+  t.after(() => stub.mock.restore());
+  await s.unlock();
+  s.wa.store!.upsertChat(GROUP, { name: "Agents" });
+  const r = await call(() => s.rt.makeServer(), "versturen_vrij", { aan: GROUP, naam: "Agents", tekst: "hoi", upload_id: "up_bestand1", bijlage_naam: "a.pdf" });
+  assert.equal(stub.mock.callCount(), 1, r.text);
+  assert.ok(s.groep.gestopt);
+  assert.match(r.text, /agents stop/);
+  assert.equal(s.sent.length, 0);
+});
+
+test("a late older edit to agents start does not undo a newer stop", async (t) => {
+  const s = await setup(t);
+  const dion = { fromMe: true, participant: MY_LID, participantAlt: undefined };
+  s.komt("D1", "iets", { ...dion, ts: now() - 200 });
+  s.komt("D2", "agents stop", { ...dion, ts: now() - 20 });
+  const edit = (ts: number) =>
+    s.wa.ingest("messages.update", [{ key: { id: "D1", remoteJid: GROUP, fromMe: true, participant: MY_LID }, update: { messageTimestamp: ts, message: { editedMessage: { message: { conversation: "agents start" } } } } }]);
+  edit(now() - 100);
+  assert.ok(s.groep.gestopt);
+  edit(now());
+  assert.ok(!s.groep.gestopt);
+});
+
+test("alleen_open never shows an unconfirmed sender; a checked one stays known after a restart", async (t) => {
+  const s = await setup(t);
+  s.world.members = [{ id: ME }, { id: ANDER }];
+  s.world.hook = 500;
+  await s.unlock();
+  s.komt("A1", "van sherin");
+  s.komt("V1", "van een vreemde", { participant: VREEMD_LID, participantAlt: undefined });
+  await wait();
+  s.state.db.prepare("UPDATE groep_in SET status = 'open' WHERE id = 'V1'").run();
+  assert.ok(!(await s.tool("groep_lezen", { alleen_open: true })).text.includes("vreemde"));
+  s.state.db.prepare("UPDATE groep_in SET status = 'onbekend' WHERE id = 'V1'").run();
+  const n = s.herstart();
+  await n.start();
+  await n.unlock();
+  const r = await n.tool("groep_lezen", { alleen_open: true });
+  assert.deepEqual(r.json.berichten.map((b: { id: string; van: string }) => [b.id, b.van]), [["A1", "ander"]]);
+});
+
+test("sends from before this version count for the hourly limit after the first unlock", async (t) => {
+  const s = await setup(t, { sendMaxPerHour: 1 });
+  await s.unlock();
+  s.wa.store!.db.prepare("INSERT INTO proposals(id, chat_jid, text, created_at, expires_at, status, decided_at, sent_id) VALUES ('P', ?, 'x', ?, ?, 'verstuurd', ?, 'OUD1')").run(PN, now(), now(), now() - 60);
+  s.rt.lock();
+  await s.unlock();
+  assert.match((await s.stuur("twee")).text, /limiet per uur/);
+});
+
+test("a caption edit is quoted; our own withdrawn message and a cleared chat do not come back", async (t) => {
+  const s = await setup(t);
+  const foto = { message: { imageMessage: { mimetype: "image/jpeg", caption: "oud" } } as proto.IMessage };
+  s.komt("F1", "", foto);
+  s.wa.ingest("messages.update", [{ key: { id: "F1", remoteJid: GROUP, participant: ANDER_LID, participantAlt: ANDER }, update: { message: { editedMessage: { message: { imageMessage: { caption: "nieuw" } } } } } }]);
+  const eigen = (await s.stuur("van ons", { citeer_bericht_id: "F1" })).json.bericht_id as string;
+  assert.equal((s.sent[0]!.quoted as unknown as { message: proto.IMessage }).message.imageMessage?.caption, "nieuw");
+  s.wa.ingest("messages.update", [{ key: { id: eigen, remoteJid: GROUP, fromMe: true, participant: MY_LID }, update: { message: null, messageStubType: 1 } }]);
+  s.komt(eigen, "🤖 van ons", { fromMe: true, participant: MY_LID, participantAlt: undefined, type: "append" });
+  assert.equal((await s.tool("groep_lezen")).json.berichten.length, 1);
+  await wait();
+  const n = s.seen.length;
+  s.wa.ingest("chats.delete", [GROUP]);
+  s.state.db.prepare("UPDATE groep_in SET sein_op = 0").run();
+  await s.groep.tik();
+  assert.equal(s.seen.length, n);
+});
+
+test("withdrawing a message does not lower the count of new threads", async (t) => {
+  const s = await setup(t);
+  s.komt("A1", "hoi");
+  await s.tool("groep_verwerkt", { bericht_id: "A1", uitkomst: "nieuwe_thread", omgeving: OMG, thread: DRAAD });
+  s.wa.ingest("messages.update", [{ key: { id: "A1", remoteJid: GROUP, participant: ANDER_LID, participantAlt: ANDER }, update: { message: null, messageStubType: 1 } }]);
+  s.komt("A1", "hoi", { type: "append" });
+  const r = await s.tool("groep_lezen");
+  assert.deepEqual([r.json.nieuwe_threads_24u, r.json.berichten.length], [1, 0]);
+});
+
+test("a stranger who already left while the webhook was down is still reported", async (t) => {
+  const s = await setup(t);
+  s.world.hook = 503;
+  s.world.members.push({ id: VREEMD_LID, phoneNumber: VREEMD });
+  s.wa.ingest("group-participants.update", { id: GROUP, participants: [], action: "add" });
+  await wait();
+  s.world.members.pop();
+  s.wa.ingest("group-participants.update", { id: GROUP, participants: [], action: "remove" });
+  await wait();
+  s.world.hook = 200;
+  await s.groep.tik();
+  await s.groep.tik();
+  assert.deepEqual(s.seen.map((x) => x.soort), ["melding"]);
+});
+
+test("WhatsApp counts more members than it shows: closed, with a warning", async (t) => {
+  const s = await setup(t);
+  s.world.size = 3;
+  assert.ok((await s.stuur("x")).fout);
+  await wait();
+  assert.equal(s.sent.length, 0);
+  assert.deepEqual(s.seen.map((x) => x.soort), ["melding"]);
+});
+
+test("undecryptable: hidden for two minutes, gone when it is a reaction, open again when text comes later", async (t) => {
+  const s = await setup(t);
+  const kapot = (id: string) => s.wa.ingest("messages.upsert", { type: "notify", messages: [{ ...msg({ id, chat: GROUP, participant: ANDER_LID, participantAlt: ANDER, ts: now(), message: null }), messageStubType: 2 }] });
+  kapot("R1");
+  kapot("A1");
+  assert.equal((await s.tool("groep_lezen", { alleen_open: true })).json.berichten.length, 0);
+  s.komt("R1", "", { message: { reactionMessage: { key: { id: "X", remoteJid: GROUP }, text: "👍" } } as proto.IMessage });
+  assert.equal((s.state.db.prepare("SELECT count(*) AS n FROM groep_in").get() as { n: number }).n, 1);
+  await s.tool("groep_verwerkt", { bericht_id: "A1", uitkomst: "vraag_aan_dion", omgeving: OMG, thread: DRAAD });
+  s.komt("A1", "nu wel");
+  await wait();
+  assert.deepEqual(s.seen.map((x) => x.id), ["A1"]);
+});
+
+test("a send without any trace is listed as uncertain", async (t) => {
+  const s = await setup(t);
+  s.world.ack = "fout";
+  const id = (await s.stuur("weg?")).json.bericht_id;
+  assert.equal((await s.tool("groep_lezen")).json.verzending_onbekend[0].id, id);
 });
 
 test("not connected is an error, never an empty list", async (t) => {

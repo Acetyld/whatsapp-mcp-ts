@@ -18,6 +18,7 @@ import {
   normalizeMessageContent,
   WAMessageStubType,
   type BaileysEventMap,
+  type proto,
   type GroupMetadata,
   type WAMessage,
   type WAMessageKey,
@@ -82,6 +83,10 @@ export class Groep {
   private vraagNr = 0;
   /** After a failed check, no new question to WhatsApp before this time (or until something changes). */
   private ledenPauze = 0;
+  /** The members that were approved for the message that is leaving now. Baileys asks for them halfway. */
+  private zending: { versie: number; data: GroupMetadata; tot: number; geweigerd: string | null } | null = null;
+  /** Withdrawn messages of our own, which have no status: they can be handed over again. */
+  private weg = new Set<string>();
   /** The other person's LIDs, as WhatsApp gave them with the members. */
   private lids = new Set<string>();
   private rij: Promise<unknown> = Promise.resolve();
@@ -101,7 +106,7 @@ export class Groep {
     this.state.db.exec(`
       CREATE TABLE IF NOT EXISTS groep_in (
         id TEXT PRIMARY KEY, nr INTEGER NOT NULL, ts INTEGER NOT NULL, binnen INTEGER NOT NULL, status TEXT NOT NULL,
-        omgeving TEXT, thread TEXT, verwerkt_op INTEGER, seinen INTEGER NOT NULL DEFAULT 0, sein_op INTEGER
+        omgeving TEXT, thread TEXT, verwerkt_op INTEGER, nieuw_op INTEGER, ingetrokken INTEGER NOT NULL DEFAULT 0, seinen INTEGER NOT NULL DEFAULT 0, sein_op INTEGER
       ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS groep_uit (
         id TEXT PRIMARY KEY, ts INTEGER NOT NULL, status TEXT NOT NULL, omgeving TEXT NOT NULL, thread TEXT NOT NULL
@@ -133,15 +138,15 @@ export class Groep {
         for (const { key, update } of arg as BaileysEventMap["messages.update"]) {
           if (!key.id) continue;
           const edited = update.message?.editedMessage?.message;
-          if (edited && this.vanDezelfde(key.id, key)) this.bewerk(key.id, describeContent(normalizeMessageContent(edited))?.text ?? null);
+          if (edited && this.vanDezelfde(key.id, key)) this.bewerk(key.id, describeContent(normalizeMessageContent(edited))?.text ?? null, toSeconds(update.messageTimestamp) || nu());
           else if (update.messageStubType === WAMessageStubType.REVOKE && update.message === null && this.magIntrekken(key.id, key)) this.trekIn(key.id);
         }
       } else if (event === "messages.delete") {
         const d = arg as BaileysEventMap["messages.delete"];
         if ("keys" in d) for (const k of d.keys) k.id && norm(k.remoteJid) === this.g.jid && this.trekIn(k.id);
-        else if (d.jid === this.g.jid) this.berichten.clear();
+        else if (d.jid === this.g.jid) this.leeg();
       } else if (event === "chats.delete") {
-        if ((arg as string[]).includes(this.g.jid)) this.berichten.clear();
+        if ((arg as string[]).includes(this.g.jid)) this.leeg();
       } else if (event === "group-participants.update") {
         if ((arg as { id?: string }).id !== this.g.jid) return;
         this.ledenGewijzigd();
@@ -155,16 +160,23 @@ export class Groep {
   private bericht(m: WAMessage): void {
     if (norm(m.key?.remoteJid) !== this.g.jid || !m.key.id) return;
     const p = parseMessage(m);
-    if (p.type === "edit") return void (this.vanDezelfde(p.targetId, m.key) && this.bewerk(p.targetId, p.text));
+    if (p.type === "edit") return void (this.vanDezelfde(p.targetId, m.key) && this.bewerk(p.targetId, p.text, p.ts));
     if (p.type === "revoke") return void (this.magIntrekken(p.targetId, m.key) && this.trekIn(p.targetId));
     const onleesbaar = isUnreadable(m);
-    if (p.type !== "message" && !onleesbaar) return;
     const id = m.key.id;
+    if (p.type !== "message" && !onleesbaar) {
+      // What could not be decrypted turns out to be a reaction or something else without text.
+      if (m.message && this.berichten.get(id)?.soort === ONLEESBAAR) {
+        this.berichten.delete(id);
+        this.state.db.prepare("DELETE FROM groep_in WHERE id = ?").run(id);
+      }
+      return;
+    }
     const ts = p.type === "message" ? p.ts : toSeconds(m.messageTimestamp) || nu();
     const had = this.berichten.get(id);
     if ((had && (onleesbaar || had.soort !== ONLEESBAAR)) || ts < nu() - BEWAAR_S) return;
     // Handed over again after it was withdrawn or refused.
-    if (this.state.isRefused(id) || this.inStatus(id) === "ingetrokken") return;
+    if (this.state.isRefused(id) || this.weg.has(id) || this.stand(id)?.ingetrokken) return;
     const van = this.afzender(m);
     const b = p.type === "message" ? { soort: p.kind as string, tekst: p.text, bestand: p.fileName, citeert: p.quotedId } : { soort: ONLEESBAAR, tekst: null, bestand: null, citeert: null };
     this.bewaar({ id, ts, van, raw: m, ...b });
@@ -177,13 +189,13 @@ export class Groep {
          ON CONFLICT(id) DO NOTHING`,
       )
       .run(id, ts, nu(), van === "ander" ? "open" : "onbekend", onleesbaar ? nu() - OPNIEUW_S + ONLEESBAAR_S : null).changes;
-    // Readable now: no need to wait any longer.
-    if (had) this.state.db.prepare("UPDATE groep_in SET sein_op = NULL WHERE id = ? AND seinen = 0").run(id);
+    // Readable now: no need to wait any longer, and whoever handled it before did not see the text.
+    if (had) this.state.db.prepare("UPDATE groep_in SET sein_op = NULL, status = ? WHERE id = ?").run(van === "ander" ? "open" : "onbekend", id);
     if (isNew || had) void this.tik();
   }
 
-  private inStatus(id: string): string | undefined {
-    return (this.state.db.prepare("SELECT status FROM groep_in WHERE id = ?").get(id) as { status: string } | undefined)?.status;
+  private stand(id: string): { status: string; ingetrokken: number } | undefined {
+    return this.state.db.prepare("SELECT status, ingetrokken FROM groep_in WHERE id = ?").get(id) as { status: string; ingetrokken: number } | undefined;
   }
 
   private bewaar(b: Bericht): void {
@@ -192,18 +204,33 @@ export class Groep {
     for (const old of [...this.berichten.values()].sort((a, c) => a.ts - c.ts).slice(0, this.berichten.size - MAX_BERICHTEN)) this.berichten.delete(old.id);
   }
 
-  private bewerk(id: string, tekst: string | null): void {
+  private bewerk(id: string, tekst: string | null, ts: number): void {
     const b = this.berichten.get(id);
     if (!b) return;
     b.tekst = tekst;
     // What gets quoted is the new text too.
-    if (b.soort === "text" && tekst !== null) b.raw = { ...b.raw, message: { conversation: tekst } } as WAMessage;
-    if (b.van === "dion") this.opdracht(tekst, nu());
+    if (tekst !== null) b.raw = { ...b.raw, message: metTekst(b.raw.message, tekst) };
+    if (b.van === "dion") this.opdracht(tekst, ts);
   }
 
   private trekIn(id: string): void {
     this.berichten.delete(id);
-    this.state.db.prepare("UPDATE groep_in SET status = 'ingetrokken', verwerkt_op = ? WHERE id = ?").run(nu(), id);
+    this.weg.add(id);
+    // What was done with it stays: the thread it went to exists.
+    this.state.db
+      .prepare("UPDATE groep_in SET ingetrokken = 1, status = CASE WHEN status IN ('open', 'onbekend') THEN 'ingetrokken' ELSE status END WHERE id = ?")
+      .run(id);
+  }
+
+  /** WhatsApp refused it after it was already handed back as sent. */
+  geweigerd(id: string): void {
+    this.berichten.delete(id);
+  }
+
+  /** The user cleared or deleted the chat on the phone. */
+  private leeg(): void {
+    const ids = this.state.db.prepare("SELECT id FROM groep_in WHERE status IN ('open', 'onbekend')").all() as { id: string }[];
+    for (const id of [...this.berichten.keys(), ...ids.map((r) => r.id)]) this.trekIn(id);
   }
 
   private isEigen(jid: string): boolean {
@@ -215,7 +242,7 @@ export class Groep {
     if (norm(key.remoteJid) !== this.g.jid) return false;
     const wie = this.afzender({ key: { ...key, id } });
     if (wie === "dion" || this.vanDezelfde(id, key)) return true;
-    return wie === "ander" && !this.berichten.has(id) && this.inStatus(id) !== undefined;
+    return wie === "ander" && !this.berichten.has(id) && this.stand(id) !== undefined;
   }
 
   /** Only the sender changes a message, and only in this group: an id says nothing about the chat. */
@@ -254,8 +281,9 @@ export class Groep {
       const ids = store.db
         .prepare("SELECT id FROM messages WHERE chat_jid = ? AND ts > ? AND deleted_at IS NULL AND raw IS NOT NULL ORDER BY ts DESC LIMIT ?")
         .all(this.g.jid, nu() - BEWAAR_S, MAX_BERICHTEN) as { id: string }[];
-      // Sent by an agent before state.db kept those ids.
-      const eerder = store.db.prepare("SELECT 1 FROM proposals WHERE sent_id = ?");
+      // Sent by an agent before state.db kept those ids: for who sent what, and for the hourly limit.
+      const eerder = store.db.prepare("SELECT sent_id AS id, decided_at AS ts FROM proposals WHERE sent_id IS NOT NULL AND decided_at > ?");
+      for (const { id, ts } of eerder.all(nu() - BEWAAR_S) as { id: string; ts: number }[]) this.state.noteSent(id, ts);
       for (const { id } of ids) {
         if (this.berichten.has(id)) continue;
         const raw = store.getWAMessage(id);
@@ -265,8 +293,10 @@ export class Groep {
         // edit is stored there by id only, without looking at the chat it came from.
         const p = parseMessage(raw);
         if (p.type !== "message") continue;
-        const agent = p.fromMe && (p.text?.startsWith(MERK) || eerder.get(id));
-        this.bewaar({ id, ts: row.ts, van: agent ? "agent" : this.afzender(raw), soort: p.kind, tekst: p.text, bestand: p.fileName, citeert: p.quotedId, raw, bewerkt: row.edited_at !== null || undefined });
+        // A status that is not onbekend means the sender was checked when it came in; the stored form can miss the number.
+        const rij = this.stand(id);
+        const van = p.fromMe && p.text?.startsWith(MERK) ? "agent" : rij && !["onbekend", "vreemd"].includes(rij.status) ? "ander" : this.afzender(raw);
+        this.bewaar({ id, ts: row.ts, van, soort: p.kind, tekst: p.text, bestand: p.fileName, citeert: p.quotedId, raw, bewerkt: row.edited_at !== null || undefined });
       }
     } catch (err) {
       this.log.error({ error: (err as Error).name }, "group: could not read the recent messages");
@@ -275,9 +305,18 @@ export class Groep {
 
   // ---------- who is in the group ----------
 
-  /** For Baileys: the members that were just checked are the ones a message goes to. */
+  /**
+   * Baileys asks this while it prepares a message, after our own checks. While groep_sturen is sending: exactly the
+   * members that were approved, or an error that stops the message when something changed since. Every other send
+   * to this group has its own check and does not get a list from here.
+   */
   ledenVoor(jid: string): GroupMetadata | undefined {
-    return jid === this.g.jid && this.meta && Date.now() - this.meta.at < LEDEN_MS ? this.meta.data : undefined;
+    const z = this.zending;
+    if (jid !== this.g.jid || !z || Date.now() > z.tot) return undefined;
+    if (z.versie !== this.versie) z.geweigerd = "de leden van de groep veranderden tijdens het versturen";
+    else if (this.gestopt) z.geweigerd = 'de gebruiker typte "agents stop"';
+    if (z.geweigerd) throw new Error("group: send stopped");
+    return z.data;
   }
 
   /** The members may have changed, or the connection was gone for a while: ask again before anything else. */
@@ -315,7 +354,8 @@ export class Groep {
 
   private beoordeel(data: GroupMetadata): Leden {
     const lids = new Set<string>();
-    let vreemd = 0;
+    // Fewer visible than WhatsApp counts: someone is in the group whom we do not see.
+    let vreemd = data.size !== undefined && data.size !== data.participants.length ? 1 : 0;
     let ik = false;
     let ander = false;
     for (const p of data.participants) {
@@ -343,7 +383,10 @@ export class Groep {
     const l = await this.leden();
     if (l.ok) {
       this.ledenPauze = 0;
+      const was = this.state.getMeta("groep_vreemd");
       this.state.setMeta("groep_vreemd", "0");
+      // Gone again, but the user never heard of it.
+      if (was === "wacht" && !(await this.sein({ soort: "melding", id: `vreemd-${nu()}`, poging: 1 }))) this.state.setMeta("groep_vreemd", "wacht");
       return l;
     }
     this.ledenPauze = nu() + OPNIEUW_S;
@@ -458,13 +501,16 @@ export class Groep {
       (this.state.db.prepare("SELECT id, status FROM groep_uit UNION ALL SELECT id, status FROM (SELECT id, status FROM groep_in ORDER BY nr)").all() as { id: string; status: string }[]).map((r) => [r.id, r.status]),
     );
     const all = [...this.berichten.values()].filter((b) => b.van !== "onbekend").sort((a, b) => a.ts - b.ts);
-    const open = (this.state.db.prepare("SELECT id FROM groep_in WHERE status = 'open' ORDER BY nr").all() as { id: string }[]).map((r) => r.id);
+    const open = (this.state.db.prepare("SELECT id FROM groep_in WHERE status = 'open' AND NOT (seinen = 0 AND coalesce(sein_op, 0) > ?) ORDER BY nr").all(nu() - OPNIEUW_S) as { id: string }[]).map((r) => r.id);
     // What still has to be passed on goes in the order it came in, the rest by its time.
     const picked = opts.alleenOpen
-      ? open.map((id) => this.berichten.get(id)).filter((b) => b !== undefined).slice(0, opts.limit ?? MAX_BERICHTEN)
+      ? open.map((id) => this.berichten.get(id)).filter((b): b is Bericht => b !== undefined && b.van !== "onbekend").slice(0, opts.limit ?? MAX_BERICHTEN)
       : all.slice(-(opts.limit ?? 30));
-    const zonderTekst = open.filter((id) => !this.berichten.has(id));
+    const zonderTekst = open.filter((id) => (this.berichten.get(id)?.van ?? "onbekend") === "onbekend");
     const dag = nu() - 86_400;
+    const verloren = (this.state.db.prepare("SELECT id, ts, omgeving, thread FROM groep_uit WHERE status = 'onbekend' AND ts > ?").all(dag) as ({ id: string; ts: number } & Plek)[])
+      .filter((r) => !this.berichten.has(r.id))
+      .map(({ ts, ...r }) => ({ ...r, tijd: formatTime(ts) }));
     return {
       berichten: picked.map((b) => {
         const q = b.citeert ? this.berichten.get(b.citeert) : undefined;
@@ -482,8 +528,10 @@ export class Groep {
         };
       }),
       open_zonder_tekst: zonderTekst.length ? zonderTekst : undefined,
+      // Sent, not certain whether it arrived, and not seen in the group either.
+      verzending_onbekend: verloren.length ? verloren : undefined,
       gestopt: this.gestopt,
-      nieuwe_threads_24u: (this.state.db.prepare("SELECT count(DISTINCT thread) AS n FROM groep_in WHERE status = 'nieuwe_thread' AND verwerkt_op > ?").get(dag) as { n: number }).n,
+      nieuwe_threads_24u: (this.state.db.prepare("SELECT count(DISTINCT thread) AS n FROM groep_in WHERE nieuw_op > ?").get(dag) as { n: number }).n,
     };
   }
 
@@ -494,8 +542,8 @@ export class Groep {
     if (!row) throw new Error(`bericht ${a.bericht_id} is geen binnengekomen bericht van deze groep`);
     if (row.status !== "open" && row.status !== "opgegeven") return { bericht_id: a.bericht_id, status: row.status, al_verwerkt: true, ...(this.plek(a.bericht_id) ?? {}) };
     this.state.db
-      .prepare("UPDATE groep_in SET status = ?, omgeving = ?, thread = ?, verwerkt_op = ? WHERE id = ?")
-      .run(a.uitkomst, met ? a.omgeving! : null, met ? a.thread! : null, nu(), a.bericht_id);
+      .prepare("UPDATE groep_in SET status = ?, omgeving = ?, thread = ?, verwerkt_op = ?, nieuw_op = coalesce(?, nieuw_op) WHERE id = ?")
+      .run(a.uitkomst, met ? a.omgeving! : null, met ? a.thread! : null, nu(), a.uitkomst === "nieuwe_thread" ? nu() : null, a.bericht_id);
     return { bericht_id: a.bericht_id, status: a.uitkomst };
   }
 
@@ -554,12 +602,16 @@ export class Groep {
       db.prepare("UPDATE groep_uit SET status = ? WHERE id = ?").run(status, id);
       this.log.info({ id, status, length: tekst.length }, "group: send");
     };
+    const zending = (this.zending = { versie: this.versie, data: l.data, tot: Date.now() + 300_000, geweigerd: null as string | null });
     try {
-      const sent = await binnen(sock.sendMessage(this.g.jid, { text: MERK + tekst }, { messageId: id, ...(quoted ? { quoted: quoted.raw } : {}) }), SEND_MS);
+      const sending = sock.sendMessage(this.g.jid, { text: MERK + tekst }, { messageId: id, ...(quoted ? { quoted: quoted.raw } : {}) });
+      // Not in the finally below: after a timeout Baileys can still be busy with it, and then ask for the members.
+      const los = () => void (this.zending === zending && (this.zending = null));
+      sending.then(los, los);
+      const sent = await binnen(sending, SEND_MS);
       if (!sent) throw new Error("no answer");
       const answer = await acks.answer(id, ACK_MS);
       if (answer === "geweigerd") {
-        this.berichten.delete(id);
         this.wa.dropRefused(id);
         klaar("geweigerd");
         throw new Geweigerd("WhatsApp weigerde het bericht. Er is niets verstuurd.");
@@ -571,6 +623,12 @@ export class Groep {
       return { status: "verstuurd", bericht_id: id, tekst: MERK + tekst };
     } catch (err) {
       if (err instanceof Geweigerd) throw err;
+      // Stopped by ledenVoor, before anything went to WhatsApp.
+      if (zending.geweigerd) {
+        this.wa.dropRefused(id);
+        klaar("geweigerd");
+        throw new Error(`Er is niets verstuurd: ${zending.geweigerd}.`);
+      }
       klaar("onbekend");
       return { status: "onbekend", bericht_id: id, let_op: "Niet zeker of het bericht is aangekomen. Verstuur het niet opnieuw, kijk eerst met groep_lezen en vraag het anders aan Dion." };
     } finally {
@@ -589,6 +647,15 @@ export class Groep {
   makeServer(): McpServer {
     return buildGroepServer(this, this.log);
   }
+}
+
+/** The same message with another text or caption, for a quote. */
+function metTekst(message: proto.IMessage | null | undefined, tekst: string): proto.IMessage {
+  const inhoud = normalizeMessageContent(message);
+  for (const soort of ["imageMessage", "videoMessage", "documentMessage"] as const) {
+    if (inhoud?.[soort]) return { [soort]: { ...inhoud[soort], caption: tekst } };
+  }
+  return { conversation: tekst };
 }
 
 /** WhatsApp said no: certain that nothing arrived. */
@@ -623,7 +690,7 @@ function buildGroepServer(groep: Groep, log: Logger): McpServer {
       title: "Groep lezen",
       description:
         "De laatste berichten van de groep, oudste eerst (hooguit 7 dagen). van: dion, agent (door een agent verstuurd) of ander (Sherin of diens AI). omgeving en thread zeggen bij welke T3-thread een bericht hoort, ook bij antwoord_op. status open: nog niet doorgegeven. Van een foto, spraakbericht of document zie je alleen de soort en het bijschrift. " +
-        "status bij ander: open, doorgestuurd, nieuwe_thread, niets_nodig, vraag_aan_dion of opgegeven (een dag blijven liggen, Dion kreeg een melding). status bij agent: verstuurd of onbekend (niet zeker of het aankwam, ook al staat het hier). soort onleesbaar: WhatsApp kon het nog niet ontsleutelen, kijk later opnieuw. bewerkt_tekst_onbekend: later bewerkt, je ziet de eerste tekst. open_zonder_tekst: ids van open berichten waarvan de tekst weg is (na een herstart), meld dat aan Dion. gestopt: Dion zette het versturen stil.",
+        "status bij ander: open, doorgestuurd, nieuwe_thread, niets_nodig, vraag_aan_dion of opgegeven (een dag blijven liggen, Dion kreeg een melding). status bij agent: verstuurd of onbekend (niet zeker of het aankwam, ook al staat het hier). soort onleesbaar: WhatsApp kon het nog niet ontsleutelen, kijk later opnieuw. bewerkt_tekst_onbekend: later bewerkt, je ziet de eerste tekst. open_zonder_tekst: ids van open berichten waarvan de tekst weg is (na een herstart), meld dat aan Dion. verzending_onbekend: verstuurd, niet zeker aangekomen en hier niet te zien. status bezig: wordt nu verstuurd. gestopt: Dion zette het versturen stil. nieuwe_threads_24u: hoeveel threads het doorgeefluik de laatste 24 uur startte.",
       inputSchema: {
         alleen_open: z.boolean().optional().describe("Alleen binnengekomen berichten die nog doorgegeven moeten worden (voor het doorgeefluik)"),
         limit: z.number().int().min(1).max(MAX_BERICHTEN).optional().describe("Standaard 30, met alleen_open alles"),
@@ -639,7 +706,7 @@ function buildGroepServer(groep: Groep, log: Logger): McpServer {
       title: "In de groep appen",
       description:
         "Verstuurt direct een tekstbericht in de groep, vanaf Dions nummer, met 🤖 ervoor. Alleen feiten over het project waar Sherin naar vraagt, of wat Dion vroeg te sturen. De rest gaat eerst naar Dion. omgeving en thread zijn die van jouw eigen T3-thread, zodat een antwoord bij jou terugkomt. " +
-        `Hooguit ${PER_THREAD_UUR} per uur per thread. Uitkomst verstuurd of onbekend; bij een fout staat er of er niets verstuurd is. Kan ruim een minuut duren. Na onbekend of een time-out: niet opnieuw versturen, groep_lezen toont de status.`,
+        `Hooguit ${PER_THREAD_UUR} per uur per thread, en samen ${PER_UUR} per uur en ${PER_DAG} per dag. Uitkomst verstuurd of onbekend; bij een fout staat er of er niets verstuurd is. Kan ruim een minuut duren. Na onbekend of een time-out: niet opnieuw versturen, groep_lezen toont de status.`,
       inputSchema: {
         tekst: z.string().min(1).max(MAX_TEKST).describe("Met WhatsApp-opmaak (*vet*, _schuin_), geen Markdown, zonder 🤖"),
         omgeving: omgeving.describe("Jouw environmentId: cat ~/.t3/userdata/environment-id"),

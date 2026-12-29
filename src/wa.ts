@@ -232,7 +232,11 @@ export class WhatsApp {
       // re-send it as ours (Baileys advisory, fixed in 7.0.2 with this rule).
       getMessage: async (key) => {
         if (!key.id) return undefined;
-        return (this.store?.getWAMessage(key.id, { fromMeOnly: true }) ?? this.groep?.eigenBericht(key))?.message ?? undefined;
+        const own = this.store?.getWAMessage(key.id, { fromMeOnly: true }) ?? this.groep?.eigenBericht(key);
+        // It is sent again to the chat of the question: never a message of one group to somewhere else.
+        const [from, to] = [own?.key.remoteJid ?? "", key.remoteJid ?? ""];
+        if ((isJidGroup(from) || isJidGroup(to)) && from !== to) return undefined;
+        return own?.message ?? undefined;
       },
       cachedGroupMetadata: async (jid) => this.groep?.ledenVoor(jid) ?? this.store?.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined,
     });
@@ -929,6 +933,7 @@ export class WhatsApp {
   dropRefused(id: string): void {
     // Remembered on disk: Baileys can still hand it over afterwards, or it waits in the sealed inbox.
     this.meta.noteRefused(id);
+    this.groep?.geweigerd(id);
     this.store?.dropRefused(id);
   }
 

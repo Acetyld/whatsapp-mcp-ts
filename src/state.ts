@@ -27,10 +27,10 @@ export class State {
   }
 
   /** Right before a message leaves. Kept as long as the messages can be. */
-  noteSent(id: string): void {
+  noteSent(id: string, at?: number): void {
     const t = Math.floor(Date.now() / 1000);
     this.db.prepare("DELETE FROM verzonden WHERE ts < ?").run(t - 400 * 86_400);
-    this.db.prepare("INSERT OR IGNORE INTO verzonden(id, ts) VALUES (?, ?)").run(id, t);
+    this.db.prepare("INSERT OR IGNORE INTO verzonden(id, ts) VALUES (?, ?)").run(id, at ?? t);
   }
 
   noteRefused(id: string): void {
