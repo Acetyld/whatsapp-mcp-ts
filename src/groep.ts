@@ -84,7 +84,7 @@ export class Groep {
   /** After a failed check, no new question to WhatsApp before this time (or until something changes). */
   private ledenPauze = 0;
   /** The members that were approved for the message that is leaving now. Baileys asks for them halfway. */
-  private zending: { versie: number; data: GroupMetadata; tot: number; geweigerd: string | null } | null = null;
+  private zending: { versie: number; data: GroupMetadata; tot: number; uitgedeeld: boolean; geweigerd: string | null } | null = null;
   /** Withdrawn messages of our own, which have no status: they can be handed over again. */
   private weg = new Set<string>();
   /** The other person's LIDs, as WhatsApp gave them with the members. */
@@ -322,9 +322,14 @@ export class Groep {
       if (!l.ok) throw new Error("group: not sent again");
       return l.data;
     }
-    if (z.versie !== this.versie) z.geweigerd = "de leden van de groep veranderden tijdens het versturen";
-    else if (this.gestopt) z.geweigerd = 'de gebruiker typte "agents stop"';
-    if (z.geweigerd) throw new Error("group: send stopped");
+    const reden =
+      z.versie !== this.versie ? "de leden van de groep veranderden tijdens het versturen" : this.gestopt ? 'de gebruiker typte "agents stop"' : null;
+    if (reden) {
+      // Once the list was handed out this message may have left: a later question is about another one.
+      if (!z.uitgedeeld) z.geweigerd = reden;
+      throw new Error("group: send stopped");
+    }
+    z.uitgedeeld = true;
     return z.data;
   }
 
@@ -618,7 +623,7 @@ export class Groep {
       db.prepare("UPDATE groep_uit SET status = ? WHERE id = ?").run(status, id);
       this.log.info({ id, status, length: tekst.length }, "group: send");
     };
-    const zending = (this.zending = { versie: this.versie, data: l.data, tot: Date.now() + 300_000, geweigerd: null as string | null });
+    const zending = (this.zending = { versie: this.versie, data: l.data, tot: Date.now() + 300_000, uitgedeeld: false, geweigerd: null as string | null });
     try {
       const sending = sock.sendMessage(this.g.jid, { text: MERK + tekst }, { messageId: id, ...(quoted ? { quoted: quoted.raw } : {}) });
       // Not in the finally below: after a timeout Baileys can still be busy with it, and then ask for the members.

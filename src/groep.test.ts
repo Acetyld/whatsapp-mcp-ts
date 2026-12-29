@@ -72,6 +72,7 @@ async function setup(t: { after: (fn: () => void) => void }, over: Partial<Confi
     bijHook: null as null | (() => void),
     /** While Baileys prepares the message, before it asks for the members. */
     bijVersturen: null as null | (() => Promise<void> | void),
+    naLijst: null as null | (() => Promise<void>),
     size: undefined as number | undefined,
     leden: [] as (number | undefined)[],
     hook: 200,
@@ -108,6 +109,7 @@ async function setup(t: { after: (fn: () => void) => void }, over: Partial<Confi
       await world.bijVersturen?.();
       // As relayMessage does it: halfway, and an error there means nothing leaves.
       world.leden.push((await wa.ledenVoorVerzending(jid))?.participants.length);
+      await world.naLijst?.();
       sent.push({ jid, text: c.text, id: o.messageId, quoted: o.quoted });
       const m = msg({ id: o.messageId, chat: jid, fromMe: true, participant: MY_LID, ts: now(), message: { conversation: c.text } });
       if (world.echo === "direct") wa.ingest("messages.upsert", { type: "append", messages: [m] });
@@ -862,6 +864,18 @@ test("agents stop during the upload of versturen_vrij stops it; what Dion approv
   assert.equal(s.sent.length, 0);
   assert.equal((await naar("versturen")).fout, false);
   assert.equal(s.sent.length, 1);
+});
+
+test("a stop after the list was handed out: the outcome is uncertain, never 'nothing was sent'", async (t) => {
+  const s = await setup(t);
+  s.world.naLijst = async () => {
+    s.komt("D1", "agents stop", { fromMe: true, participant: MY_LID, participantAlt: undefined });
+    await assert.rejects(s.wa.ledenVoorVerzending(GROUP));
+    throw new Error("connection lost");
+  };
+  const r = await s.stuur("kan weg zijn");
+  assert.equal(r.json?.status, "onbekend", r.text);
+  assert.ok(!s.state.isRefused(r.json.bericht_id));
 });
 
 test("not connected is an error, never an empty list", async (t) => {

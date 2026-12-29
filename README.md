@@ -185,6 +185,9 @@ its own that opens nothing else (`src/groep.ts`). It works without approval per 
   `blijft_liggen-` (messages nobody handled for a day).
 - The owner types `agents stop` in the group to stop `groep_sturen`, and `versturen_vrij` to this group, and
   `agents start` to resume. What he approves himself still goes.
+- Known gap: Baileys keeps a sent message in its own memory for five minutes and answers a device that asks for it
+  again from there, without asking this server. A normal WhatsApp only asks for a message it was sent. After that,
+  or when the whole group would get it again, the members are checked first.
 - Texts are never written to disk by this part. `state.db` keeps ids, times and thread ids for 90 days,
   and the ids and times of everything this server sent.
   What this does mean: the running, locked server can read this one group (it always received the messages,
