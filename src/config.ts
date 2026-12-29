@@ -55,6 +55,17 @@ export type Config = {
   akkoord: { sleutel: string; doel: string } | null;
   /** Refuse every older way of sending that asks for approval. */
   akkoordAlleen: boolean;
+  /** One group for the agents, open while the vault is locked (see groep.ts). Null = that endpoint does not exist. */
+  groep: GroepConfig | null;
+};
+
+export type GroepConfig = {
+  jid: string;
+  /** Phone jid of the only other person in the group. */
+  persoon: string;
+  token: string;
+  webhookUrl: string;
+  webhookGeheim: string;
 };
 
 function int(name: string, fallback: number, min: number, max: number): number {
@@ -119,6 +130,23 @@ export function akkoordConfig(env: NodeJS.ProcessEnv): Pick<Config, "akkoord" | 
   return { akkoord: sleutel ? { sleutel, doel } : null, akkoordAlleen: only === "true" };
 }
 
+/** WA_GROEP_*: all five or none. Half a configuration stops the server instead of leaving a check out. */
+export function groepConfig(env: NodeJS.ProcessEnv): GroepConfig | null {
+  const names = ["WA_GROEP_JID", "WA_GROEP_PERSOON", "WA_GROEP_TOKEN", "WA_GROEP_WEBHOOK_URL", "WA_GROEP_WEBHOOK_SECRET"] as const;
+  const [jid, persoon, token, webhookUrl, webhookGeheim] = names.map((n) => (env[n] ?? "").trim()) as [string, string, string, string, string];
+  const missing = names.filter((n) => !(env[n] ?? "").trim());
+  if (missing.length === names.length) return null;
+  if (missing.length) throw new Error(`${missing.join(", ")} missing: set all WA_GROEP_ settings or none`);
+  if (!/^[\d-]+@g\.us$/.test(jid)) throw new Error("WA_GROEP_JID is not a group jid");
+  if (!/^\d{8,15}$/.test(persoon)) throw new Error("WA_GROEP_PERSOON is not a phone number (digits, international)");
+  if (token.length < 32) throw new Error("WA_GROEP_TOKEN is shorter than 32 characters");
+  if (token === env.WA_MCP_TOKEN) throw new Error("WA_GROEP_TOKEN must differ from WA_MCP_TOKEN");
+  if (webhookGeheim.length < 32) throw new Error("WA_GROEP_WEBHOOK_SECRET is shorter than 32 characters");
+  // The address holds a token, so it is not repeated here.
+  if (!URL.canParse(webhookUrl) || new URL(webhookUrl).protocol !== "https:") throw new Error("WA_GROEP_WEBHOOK_URL is not an https address");
+  return { jid, persoon: `${persoon}@s.whatsapp.net`, token, webhookUrl, webhookGeheim };
+}
+
 export function loadConfig(): Config {
   const token = process.env.WA_MCP_TOKEN ?? "";
   if (token.length < 32) {
@@ -172,5 +200,6 @@ export function loadConfig(): Config {
     uploadsToken: (process.env.WA_UPLOADS_TOKEN ?? "").trim(),
     vaultHours: int("WA_VAULT_HOURS", 4, 1, 24),
     ...akkoordConfig(process.env),
+    groep: groepConfig(process.env),
   };
 }

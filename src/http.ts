@@ -113,6 +113,7 @@ export function startHttp(
   makeServer: () => McpServer,
   health: () => { state: string; silentMinutes: number | null; silenceAlarm: boolean; vault?: VaultStatus },
   vault?: VaultApi,
+  groep?: { token: string; makeServer: () => McpServer } | null,
 ): http.Server {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -129,7 +130,9 @@ export function startHttp(
       });
       return;
     }
-    if (url.pathname !== "/mcp" && !(vault && url.pathname.startsWith("/vault/"))) {
+    // The group of the agents: an endpoint of its own, with a token that opens nothing else.
+    const ep = url.pathname === "/mcp" ? { token: cfg.token, makeServer } : url.pathname === "/groep/mcp" ? groep : null;
+    if (!ep && !(vault && url.pathname.startsWith("/vault/"))) {
       send(res, 404, { error: "not found" });
       return;
     }
@@ -147,7 +150,7 @@ export function startHttp(
       await vaultRoute(req, res, url.pathname, vault, log);
       return;
     }
-    if (!tokenMatches(req.headers.authorization, cfg.token)) {
+    if (!ep || !tokenMatches(req.headers.authorization, ep.token)) {
       log.warn({ path: url.pathname }, "unauthorized request");
       send(res, 401, { error: "unauthorized" });
       return;
@@ -164,7 +167,7 @@ export function startHttp(
       send(res, (err as { status?: number }).status ?? 400, { error: (err as Error).message });
       return;
     }
-    const mcp = makeServer();
+    const mcp = ep.makeServer();
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       void transport.close();

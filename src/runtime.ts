@@ -13,6 +13,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, r
 import path from "node:path";
 import { isPlainDbFile, openDb, rekeyFile, type DB } from "./db.ts";
 import { runImport, type ImportArgs } from "./import-chat.ts";
+import { Groep } from "./groep.ts";
 import { Inbox } from "./inbox.ts";
 import type { Logger } from "./log.ts";
 import { MediaStore } from "./media.ts";
@@ -94,6 +95,8 @@ export class Runtime {
   /** Remembers the proofs that were used, so it has to outlive the MCP server of one request. */
   private readonly bewijzen: Bewijzen | null;
   inbox: Inbox | null;
+  /** The one group that works while locked (WA_GROEP_*), or null. */
+  readonly groep: Groep | null;
   session: Session | null = null;
   private until: number | null = null;
   private lockTimer: NodeJS.Timeout | null = null;
@@ -108,6 +111,8 @@ export class Runtime {
     this.wa = opts.wa;
     this.bewijzen = opts.cfg.akkoord ? new Bewijzen(opts.cfg.akkoord) : null;
     this.inbox = this.encrypted ? new Inbox(opts.cfg.dataDir, opts.vault!.inboxPublic) : null;
+    this.groep = opts.cfg.groep ? new Groep({ cfg: opts.cfg, wa: opts.wa, state: opts.state, log: opts.log }) : null;
+    this.wa.groep = this.groep;
     // Each time WhatsApp connects: fetch the files that are still missing (also after an unlock).
     this.wa.onOpen = () => this.backfill();
   }
@@ -118,6 +123,7 @@ export class Runtime {
 
   /** Starts the server. Encrypted: stays locked and waits for an unlock. Otherwise: as before. */
   async start(): Promise<void> {
+    this.groep?.start();
     if (this.encrypted) {
       this.wa.authKey = null;
       this.wa.sink = (event, arg, at) => this.inbox!.append(event, arg, at);
@@ -127,7 +133,8 @@ export class Runtime {
       this.log.info("vault active: locked until the phone approves");
       return;
     }
-    this.openSession(null);
+    const { store } = this.openSession(null);
+    this.groep?.vul(store);
     await this.wa.start();
   }
 
@@ -155,7 +162,11 @@ export class Runtime {
   private openSession(keys: { db: Buffer; media: Buffer } | null): Session {
     const db = openDb(this.cfg.dataDir, keys?.db ?? null);
     const store = new Store(db);
-    const approvals = new Approvals(store, { ttlMinutes: this.cfg.approvalTtlMinutes, maxPerHour: this.cfg.sendMaxPerHour });
+    const approvals = new Approvals(store, {
+      ttlMinutes: this.cfg.approvalTtlMinutes,
+      maxPerHour: this.cfg.sendMaxPerHour,
+      ook: () => this.groep?.verstuurdLaatsteUur() ?? 0,
+    });
     // Proposals from before the restart or the last lock: their yes cannot come any more.
     approvals.expireAllOnStart();
     const mediaKey = keys?.media ?? null;
@@ -288,6 +299,8 @@ export class Runtime {
           wipe(keys.db);
         }
         this.replay(keys);
+        this.groep?.vul(this.session!.store);
+        void this.groep?.tik(true);
       } else {
         wipe(keys.db, keys.media);
       }
@@ -463,6 +476,7 @@ export class Runtime {
 
   /** For shutdown. */
   close(): void {
+    this.groep?.stop();
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     if (this.lockTimer) clearTimeout(this.lockTimer);
     this.closeSession();

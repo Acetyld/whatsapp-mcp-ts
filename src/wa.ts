@@ -3,6 +3,7 @@ import makeWASocket, {
   defaultReconnectPolicy,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  generateMessageIDV2,
   getBinaryNodeChild,
   isJidGroup,
   isLidUser,
@@ -18,6 +19,7 @@ import makeWASocket, {
   type BinaryNode,
   type GroupMetadata,
   type WAMessage,
+  type WAMessageKey,
   type WASocket,
 } from "baileys";
 import { readFileSync, rmSync } from "node:fs";
@@ -25,9 +27,11 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import { openAuthDb, type DB } from "./db.ts";
+import type { Groep } from "./groep.ts";
 import type { Logger } from "./log.ts";
 import type { MediaStore } from "./media.ts";
 import { describeContent, isUnreadable, parseMessage, toSeconds } from "./parse.ts";
+import type { State } from "./state.ts";
 import type { MessageRow, Store } from "./store.ts";
 import { sendAs } from "./uploads.ts";
 
@@ -61,7 +65,7 @@ export function isSendableJid(jid: string): boolean {
 }
 
 /** Where the lease and the time of the last message live: readable while the vault is locked. */
-export type MetaStore = { getMeta(key: string): string | null; setMeta(key: string, value: string): void };
+export type MetaStore = State;
 
 /** The events that carry content. While the vault is locked they go to the sealed inbox instead of the store. */
 type DataHandler = (arg: never, at: number) => unknown;
@@ -106,6 +110,10 @@ export class WhatsApp {
   lastInboundAt: number | null = null;
   /** Downloads photos and voice messages (and transcribes the voice ones). Set by main.ts. */
   media: MediaStore | null = null;
+  /** The one group that works while the vault is locked. Set by the runtime when it is configured. */
+  groep: Groep | null = null;
+  /** Ordinary sends that Baileys is working on. */
+  private onderweg = new Set<{ jid: string; check?: () => void }>();
   /** Called each time the connection opens. Set by main.ts. */
   onOpen: (() => void) | null = null;
   private closeAuth: (() => void) | null = null;
@@ -115,8 +123,6 @@ export class WhatsApp {
     reject: (err: Error) => void;
     requested: boolean;
   } | null = null;
-  /** Messages of our own that WhatsApp refused: Baileys can still hand them over as sent afterwards. */
-  private refused = new Set<string>();
   private groupFetches = new Map<string, Promise<GroupMetadata | null>>();
   private registered = false;
   private lastQrAt = 0;
@@ -227,11 +233,8 @@ export class WhatsApp {
       generateHighQualityLinkPreview: false,
       // Only our own messages: answering a retry request with someone else's message would
       // re-send it as ours (Baileys advisory, fixed in 7.0.2 with this rule).
-      getMessage: async (key) => {
-        if (!key.id) return undefined;
-        return this.store?.getWAMessage(key.id, { fromMeOnly: true })?.message ?? undefined;
-      },
-      cachedGroupMetadata: async (jid) => this.store?.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined,
+      getMessage: (key) => this.opnieuw(key),
+      cachedGroupMetadata: (jid) => this.ledenVoorVerzending(jid),
     });
     this.sock = sock;
 
@@ -413,6 +416,8 @@ export class WhatsApp {
   ingest(event: string, arg: unknown, at: number = Math.floor(Date.now() / 1000)): unknown {
     const fn = this.handlers.get(event) as ((arg: unknown, at: number) => unknown) | undefined;
     if (!fn) return undefined;
+    // Before the choice between storing and sealing, and not in replay: once per event, open or locked.
+    this.groep?.zie(event, arg);
     if (this.store) return fn(arg, at);
     this.seal(event, arg, at);
     return undefined;
@@ -499,6 +504,7 @@ export class WhatsApp {
       this.setState("verbonden", null);
       void this.goUnavailable();
       this.onOpen?.();
+      this.groep?.verbonden();
     }
     if (u.receivedPendingNotifications !== undefined) this.caughtUpAt = u.receivedPendingNotifications ? Date.now() : null;
     if (u.isOnline === true) {
@@ -508,6 +514,7 @@ export class WhatsApp {
       this.isOnline = false;
     }
     if (u.connection === "close") {
+      this.groep?.ledenGewijzigd();
       this.caughtUpAt = null;
       const code = boomCode(u.lastDisconnect?.error);
       this.log.info({ statusCode: code, by: u.lastDisconnect?.initiatedBy }, "connection closed");
@@ -526,7 +533,7 @@ export class WhatsApp {
    * Keep the phone's notifications: WhatsApp sends them only while no linked device is active.
    * Baileys can still mark the account online with markOnlineOnConnect off (issue #2553).
    */
-  private async goUnavailable(): Promise<void> {
+  async goUnavailable(): Promise<void> {
     if (!this.cfg.presenceUnavailable || !this.sock) return;
     try {
       await this.sock.sendPresenceUpdate("unavailable");
@@ -552,7 +559,7 @@ export class WhatsApp {
   onMessages(messages: WAMessage[], type: string): void {
     let stored = 0;
     for (const msg of messages) {
-      if (msg.key?.fromMe && msg.key.id && this.refused.has(msg.key.id)) continue;
+      if (msg.key?.fromMe && msg.key.id && this.meta.isRefused(msg.key.id)) continue;
       try {
         const p = parseMessage(msg);
         this.trackUnreadable(msg);
@@ -861,6 +868,46 @@ export class WhatsApp {
     return Boolean(this.sock?.authState?.creds?.accountSettings?.unarchiveChats);
   }
 
+  /** For Baileys: a message of our own that a device asks for again. It goes to the chat of the question. */
+  async opnieuw(key: WAMessageKey): Promise<proto.IMessage | undefined> {
+    if (!key.id) return undefined;
+    const own = this.store?.getWAMessage(key.id, { fromMeOnly: true }) ?? this.groep?.eigenBericht(key);
+    // Never a message of one group to somewhere else.
+    const [from, to] = [own?.key.remoteJid ?? "", key.remoteJid ?? ""];
+    if ((isJidGroup(from) || isJidGroup(to)) && from !== to) return undefined;
+    if (own && this.groep && to === this.groep.g.jid && !(await this.groep.magOpnieuw(key))) return undefined;
+    return own?.message ?? undefined;
+  }
+
+  /** For Baileys: who gets a message to this group. Asked while the message is prepared, also when it is sent again. */
+  async ledenVoorVerzending(jid: string): Promise<GroupMetadata | undefined> {
+    const checks = [...this.onderweg].filter((s) => s.jid === jid).map((s) => s.check);
+    return (await this.groep?.ledenVoor(jid, checks)) ?? this.store?.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined;
+  }
+
+  /** check runs again halfway, after an attachment was uploaded: an error there stops the message. */
+  private async verzend(sock: WASocket, jid: string, content: AnyMessageContent, quoted: WAMessage | null, check?: () => void): Promise<WAMessage | undefined> {
+    const s = { jid, check };
+    this.onderweg.add(s);
+    try {
+      return await sock.sendMessage(jid, content, { messageId: this.nieuwId(), ...(quoted ? { quoted } : {}) });
+    } finally {
+      this.onderweg.delete(s);
+    }
+  }
+
+  /** The id is chosen before sending, because Baileys can hand the message back before sendMessage returns. */
+  nieuwId(): string {
+    const id = generateMessageIDV2(this.me.jid ?? undefined);
+    this.meta.noteSent(id);
+    return id;
+  }
+
+  /** The members as WhatsApp gives them now. Not stored, so it works while locked. */
+  async groepLeden(jid: string): Promise<GroupMetadata> {
+    return this.ensureConnected().groupMetadata(jid);
+  }
+
   /**
    * onHandOver is called right before the message goes to Baileys: an error before that is certain not to
    * have sent anything, an error after it is not.
@@ -870,7 +917,7 @@ export class WhatsApp {
     const quoted = quotedId ? this.st.getWAMessage(quotedId) : null;
     if (quotedId && !quoted) throw new Error(`bericht ${quotedId} om te citeren niet gevonden`);
     onHandOver?.();
-    const sent = await sock.sendMessage(jid, { text }, quoted ? { quoted } : {});
+    const sent = await this.verzend(sock, jid, { text }, quoted, onHandOver);
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
     this.onMessages([sent], "sent");
     void this.goUnavailable();
@@ -899,7 +946,7 @@ export class WhatsApp {
             ? { audio: file.buffer, mimetype: file.mime }
             : { document: file.buffer, mimetype: file.mime, fileName: file.name, ...cap };
     onHandOver?.();
-    const sent = await sock.sendMessage(jid, content, quoted ? { quoted } : {});
+    const sent = await this.verzend(sock, jid, content, quoted, onHandOver);
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
     this.onMessages([sent], "sent");
     void this.goUnavailable();
@@ -908,8 +955,10 @@ export class WhatsApp {
 
   /** A message WhatsApp refused was stored when it left, but it is not in the chat. */
   dropRefused(id: string): void {
-    this.refused.add(id);
-    this.st.dropRefused(id);
+    // Remembered on disk: Baileys can still hand it over afterwards, or it waits in the sealed inbox.
+    this.meta.noteRefused(id);
+    this.groep?.geweigerd(id);
+    this.store?.dropRefused(id);
   }
 
   /**

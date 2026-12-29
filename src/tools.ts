@@ -142,11 +142,14 @@ export function buildServer(deps: Deps): McpServer {
   });
 
   /** Sends a claimed proposal once and reports the outcome. A timeout is never retried: it may have arrived. */
-  const deliver = async (p: Proposal, direct: Direct | null = null): Promise<CallToolResult> => {
+  const deliver = async (p: Proposal, direct: Direct | null = null, lastCheck?: () => void): Promise<CallToolResult> => {
     let done: Proposal;
     let messageId: string | undefined;
     let acks: ReturnType<WhatsApp["watchAcks"]> | null = null;
-    const onHandOver = direct ? () => void (direct.begonnen = true) : undefined;
+    const onHandOver = () => {
+      lastCheck?.();
+      if (direct) direct.begonnen = true;
+    };
     try {
       const file = direct
         ? direct.file && { buffer: direct.file.data, mime: direct.file.mime, soort: direct.file.soort, name: direct.file.name }
@@ -245,6 +248,8 @@ export function buildServer(deps: Deps): McpServer {
     reason: string,
     logLine: string,
     direct: Direct | null = null,
+    /** Right before the message leaves, after the attachment was fetched. Throws to stop it. */
+    lastCheck?: () => void,
   ): Promise<{ result: CallToolResult; claimed: Proposal } | { error: string }> => {
     const { tekst, citeer_bericht_id, upload_id } = message;
     const wrong = messageError(canonical, message);
@@ -269,7 +274,7 @@ export function buildServer(deps: Deps): McpServer {
       throw err;
     }
     log.info(direct ? { proposal: claimed.id } : { proposal: claimed.id, length: tekst.length, media: Boolean(file) }, logLine);
-    return { result: await deliver(claimed, direct), claimed };
+    return { result: await deliver(claimed, direct, lastCheck), claimed };
   };
 
   /** fresh: for akkoord. Asks WhatsApp for the group as it is now, and stores nothing. */
@@ -962,7 +967,12 @@ export function buildServer(deps: Deps): McpServer {
         if ("error" in t) return fail(t.error);
         const why = await notFree(t.canonical);
         if (why) return fail(`${why} Er is niets verstuurd. ${askFirst}`);
-        const sentNow = await sendChecked(t.canonical, { tekst, citeer_bericht_id, upload_id, bijlage_naam }, "vrijgegeven ontvanger (versturen_vrij)", "free send");
+        const stopped = () => Boolean(wa.groep?.gestopt && t.canonical === wa.groep.g.jid);
+        const stoppedText = 'De gebruiker zette de agents stil met "agents stop" in deze groep. Er is niets verstuurd.';
+        if (stopped()) return fail(stoppedText);
+        const sentNow = await sendChecked(t.canonical, { tekst, citeer_bericht_id, upload_id, bijlage_naam }, "vrijgegeven ontvanger (versturen_vrij)", "free send", null, () => {
+          if (stopped()) throw new Error(stoppedText);
+        });
         if ("error" in sentNow) return fail(sentNow.error);
         return sentNow.result;
       },
