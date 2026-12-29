@@ -19,6 +19,7 @@ import makeWASocket, {
   type BinaryNode,
   type GroupMetadata,
   type WAMessage,
+  type WAMessageKey,
   type WASocket,
 } from "baileys";
 import { readFileSync, rmSync } from "node:fs";
@@ -111,6 +112,8 @@ export class WhatsApp {
   media: MediaStore | null = null;
   /** The one group that works while the vault is locked. Set by the runtime when it is configured. */
   groep: Groep | null = null;
+  /** Ordinary sends that Baileys is working on. */
+  private onderweg = new Set<{ jid: string; check?: () => void }>();
   /** Called each time the connection opens. Set by main.ts. */
   onOpen: (() => void) | null = null;
   private closeAuth: (() => void) | null = null;
@@ -230,15 +233,8 @@ export class WhatsApp {
       generateHighQualityLinkPreview: false,
       // Only our own messages: answering a retry request with someone else's message would
       // re-send it as ours (Baileys advisory, fixed in 7.0.2 with this rule).
-      getMessage: async (key) => {
-        if (!key.id) return undefined;
-        const own = this.store?.getWAMessage(key.id, { fromMeOnly: true }) ?? this.groep?.eigenBericht(key);
-        // It is sent again to the chat of the question: never a message of one group to somewhere else.
-        const [from, to] = [own?.key.remoteJid ?? "", key.remoteJid ?? ""];
-        if ((isJidGroup(from) || isJidGroup(to)) && from !== to) return undefined;
-        return own?.message ?? undefined;
-      },
-      cachedGroupMetadata: async (jid) => this.groep?.ledenVoor(jid) ?? this.store?.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined,
+      getMessage: (key) => this.opnieuw(key),
+      cachedGroupMetadata: (jid) => this.ledenVoorVerzending(jid),
     });
     this.sock = sock;
 
@@ -872,6 +868,34 @@ export class WhatsApp {
     return Boolean(this.sock?.authState?.creds?.accountSettings?.unarchiveChats);
   }
 
+  /** For Baileys: a message of our own that a device asks for again. It goes to the chat of the question. */
+  async opnieuw(key: WAMessageKey): Promise<proto.IMessage | undefined> {
+    if (!key.id) return undefined;
+    const own = this.store?.getWAMessage(key.id, { fromMeOnly: true }) ?? this.groep?.eigenBericht(key);
+    // Never a message of one group to somewhere else.
+    const [from, to] = [own?.key.remoteJid ?? "", key.remoteJid ?? ""];
+    if ((isJidGroup(from) || isJidGroup(to)) && from !== to) return undefined;
+    if (own && this.groep && to === this.groep.g.jid && !(await this.groep.magOpnieuw(key))) return undefined;
+    return own?.message ?? undefined;
+  }
+
+  /** For Baileys: who gets a message to this group. Asked while the message is prepared, also when it is sent again. */
+  async ledenVoorVerzending(jid: string): Promise<GroupMetadata | undefined> {
+    const checks = [...this.onderweg].filter((s) => s.jid === jid).map((s) => s.check);
+    return (await this.groep?.ledenVoor(jid, checks)) ?? this.store?.getGroupMeta<GroupMetadata>(jid, GROUP_META_MAX_AGE) ?? undefined;
+  }
+
+  /** check runs again halfway, after an attachment was uploaded: an error there stops the message. */
+  private async verzend(sock: WASocket, jid: string, content: AnyMessageContent, quoted: WAMessage | null, check?: () => void): Promise<WAMessage | undefined> {
+    const s = { jid, check };
+    this.onderweg.add(s);
+    try {
+      return await sock.sendMessage(jid, content, { messageId: this.nieuwId(), ...(quoted ? { quoted } : {}) });
+    } finally {
+      this.onderweg.delete(s);
+    }
+  }
+
   /** The id is chosen before sending, because Baileys can hand the message back before sendMessage returns. */
   nieuwId(): string {
     const id = generateMessageIDV2(this.me.jid ?? undefined);
@@ -893,7 +917,7 @@ export class WhatsApp {
     const quoted = quotedId ? this.st.getWAMessage(quotedId) : null;
     if (quotedId && !quoted) throw new Error(`bericht ${quotedId} om te citeren niet gevonden`);
     onHandOver?.();
-    const sent = await sock.sendMessage(jid, { text }, { messageId: this.nieuwId(), ...(quoted ? { quoted } : {}) });
+    const sent = await this.verzend(sock, jid, { text }, quoted, onHandOver);
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
     this.onMessages([sent], "sent");
     void this.goUnavailable();
@@ -922,7 +946,7 @@ export class WhatsApp {
             ? { audio: file.buffer, mimetype: file.mime }
             : { document: file.buffer, mimetype: file.mime, fileName: file.name, ...cap };
     onHandOver?.();
-    const sent = await sock.sendMessage(jid, content, { messageId: this.nieuwId(), ...(quoted ? { quoted } : {}) });
+    const sent = await this.verzend(sock, jid, content, quoted, onHandOver);
     if (!sent?.key?.id) throw new Error("WhatsApp gaf geen bericht-id terug");
     this.onMessages([sent], "sent");
     void this.goUnavailable();

@@ -13,6 +13,7 @@ import type { proto, WASocket } from "baileys";
 import pino from "pino";
 import { groepConfig, type Config } from "./config.ts";
 import { startHttp } from "./http.ts";
+import { parseMessage } from "./parse.ts";
 import { LOCKED_TEXT, Runtime } from "./runtime.ts";
 import { State } from "./state.ts";
 import { GROUP, msg, PN, testConfig } from "./test-helpers.ts";
@@ -102,11 +103,11 @@ async function setup(t: { after: (fn: () => void) => void }, over: Partial<Confi
       await hook?.();
       return { id: jid, subject: "Agents", announce: world.announce, participants, size: world.size };
     },
-    async sendMessage(jid: string, c: { text: string }, o: { messageId: string; quoted?: never }) {
+    async sendMessage(jid: string, c: { text: string; document?: unknown }, o: { messageId: string; quoted?: never }) {
       if (world.ack === "fout") throw new Error("connection lost");
       await world.bijVersturen?.();
       // As relayMessage does it: halfway, and an error there means nothing leaves.
-      world.leden.push(rt.groep!.ledenVoor(jid)?.participants.length);
+      world.leden.push((await wa.ledenVoorVerzending(jid))?.participants.length);
       sent.push({ jid, text: c.text, id: o.messageId, quoted: o.quoted });
       const m = msg({ id: o.messageId, chat: jid, fromMe: true, participant: MY_LID, ts: now(), message: { conversation: c.text } });
       if (world.echo === "direct") wa.ingest("messages.upsert", { type: "append", messages: [m] });
@@ -166,6 +167,10 @@ async function call(make: () => ReturnType<Runtime["makeServer"]>, name: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return { fout: Boolean(res.isError), text, json: (res.isError ? null : safe(text)) as any };
 }
+const eigen = (id: string) => {
+  const m = msg({ id, chat: PN, fromMe: true, ts: now(), message: { conversation: "prive" } });
+  return [parseMessage(m) as Extract<ReturnType<typeof parseMessage>, { type: "message" }>, m] as const;
+};
 const safe = (s: string) => {
   try {
     return JSON.parse(s) as unknown;
@@ -673,7 +678,7 @@ test("the members or the stop word change while a message is prepared: it does n
   };
   const r = await s.stuur("fout");
   assert.ok(r.fout && /veranderden/.test(r.text), r.text);
-  assert.equal(s.groep.ledenVoor(GROUP), undefined, "a rejected list is never handed out, also not to another send");
+  await assert.rejects(s.wa.ledenVoorVerzending(GROUP), "a rejected list is never handed out");
   s.world.members.pop();
   s.groep.ledenGewijzigd();
   s.world.bijVersturen = () => void s.komt("D1", "agents stop", { fromMe: true, participant: MY_LID, participantAlt: undefined });
@@ -808,6 +813,55 @@ test("a send without any trace is listed as uncertain", async (t) => {
   s.world.ack = "fout";
   const id = (await s.stuur("weg?")).json.bericht_id;
   assert.equal((await s.tool("groep_lezen")).json.verzending_onbekend[0].id, id);
+});
+
+test("a stranger's message that was given up on stays a stranger's after a restart", async (t) => {
+  const s = await setup(t);
+  await s.unlock();
+  s.world.members.push({ id: VREEMD_LID, phoneNumber: VREEMD });
+  s.komt("V1", "tekst van een vreemde", { participant: VREEMD_LID, participantAlt: undefined });
+  await wait();
+  s.state.db.prepare("UPDATE groep_in SET binnen = binnen - 90000").run();
+  s.groep.ledenGewijzigd();
+  await s.groep.tik();
+  s.world.members.pop();
+  const n = s.herstart();
+  await n.start();
+  await n.unlock();
+  assert.ok(!(await n.tool("groep_lezen")).text.includes("vreemde"));
+  assert.equal((await n.tool("groep_verwerkt", { bericht_id: "V1", uitkomst: "niets_nodig" })).json.al_verwerkt, true);
+});
+
+test("sent again on request: only to the two people, and only while nobody else is in the group", async (t) => {
+  const s = await setup(t);
+  const id = (await s.stuur("van ons")).json.bericht_id as string;
+  const vraag = (participant: string) => s.wa.opnieuw({ id, remoteJid: GROUP, fromMe: true, participant });
+  assert.equal((await vraag("222222222222222:3@lid"))?.conversation, "🤖 van ons", "another device of the same person");
+  assert.equal(await vraag(VREEMD_LID), undefined);
+  assert.equal((await s.wa.ledenVoorVerzending(GROUP))?.participants.length, 2);
+  await s.unlock();
+  assert.equal(await s.wa.opnieuw({ id, remoteJid: PN, fromMe: true }), undefined, "from the store: not to another chat");
+  assert.equal(await vraag(VREEMD_LID), undefined, "from the store: not to someone else");
+  s.world.members.push({ id: VREEMD_LID, phoneNumber: VREEMD });
+  s.groep.ledenGewijzigd();
+  assert.equal(await vraag(ANDER_LID), undefined);
+  await assert.rejects(s.wa.ledenVoorVerzending(GROUP));
+  // Every other chat is as before.
+  s.wa.store!.saveMessage(...eigen("P1"));
+  assert.equal((await s.wa.opnieuw({ id: "P1", remoteJid: PN, fromMe: true }))?.conversation, "prive");
+  assert.equal(await s.wa.ledenVoorVerzending("120363099999999999@g.us"), undefined);
+});
+
+test("agents stop during the upload of versturen_vrij stops it; what Dion approves goes on", async (t) => {
+  const s = await setup(t, { freePeople: [ANDER], freeGroups: [GROUP] });
+  await s.unlock();
+  s.wa.store!.upsertChat(GROUP, { name: "Agents" });
+  const naar = (tool: string) => call(() => s.rt.makeServer(), tool, { aan: GROUP, naam: "Agents", tekst: "hoi" });
+  s.world.bijVersturen = () => void s.komt("D1", "agents stop", { fromMe: true, participant: MY_LID, participantAlt: undefined });
+  assert.match((await naar("versturen_vrij")).text, /agents stop/);
+  assert.equal(s.sent.length, 0);
+  assert.equal((await naar("versturen")).fout, false);
+  assert.equal(s.sent.length, 1);
 });
 
 test("not connected is an error, never an empty list", async (t) => {

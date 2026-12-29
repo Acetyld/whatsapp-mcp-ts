@@ -293,8 +293,9 @@ export class Groep {
         // edit is stored there by id only, without looking at the chat it came from.
         const p = parseMessage(raw);
         if (p.type !== "message") continue;
-        // A status that is not onbekend means the sender was checked when it came in; the stored form can miss the number.
         const rij = this.stand(id);
+        if (rij?.ingetrokken) continue;
+        // Any status but these two means the sender was checked when it came in; the stored form can miss the number.
         const van = p.fromMe && p.text?.startsWith(MERK) ? "agent" : rij && !["onbekend", "vreemd"].includes(rij.status) ? "ander" : this.afzender(raw);
         this.bewaar({ id, ts: row.ts, van, soort: p.kind, tekst: p.text, bestand: p.fileName, citeert: p.quotedId, raw, bewerkt: row.edited_at !== null || undefined });
       }
@@ -307,16 +308,31 @@ export class Groep {
 
   /**
    * Baileys asks this while it prepares a message, after our own checks. While groep_sturen is sending: exactly the
-   * members that were approved, or an error that stops the message when something changed since. Every other send
-   * to this group has its own check and does not get a list from here.
+   * members that were approved, or an error that stops the message when something changed since. Another tool that is
+   * sending (gewoon) has its own check and gets no list from here. Neither of the two: a device asked for an older
+   * message again and Baileys sends it to the whole group, so only when the group is still in order.
    */
-  ledenVoor(jid: string): GroupMetadata | undefined {
-    const z = this.zending;
-    if (jid !== this.g.jid || !z || Date.now() > z.tot) return undefined;
+  async ledenVoor(jid: string, gewoon: ((() => void) | undefined)[] = []): Promise<GroupMetadata | undefined> {
+    if (jid !== this.g.jid) return undefined;
+    const z = this.zending && Date.now() <= this.zending.tot ? this.zending : null;
+    if (!z) {
+      for (const check of gewoon) check?.();
+      if (gewoon.length) return undefined;
+      const l = await this.leden();
+      if (!l.ok) throw new Error("group: not sent again");
+      return l.data;
+    }
     if (z.versie !== this.versie) z.geweigerd = "de leden van de groep veranderden tijdens het versturen";
     else if (this.gestopt) z.geweigerd = 'de gebruiker typte "agents stop"';
     if (z.geweigerd) throw new Error("group: send stopped");
     return z.data;
+  }
+
+  /** May this device get a message of ours again? Only one of the two people, and only while the group is in order. */
+  async magOpnieuw(key: WAMessageKey): Promise<boolean> {
+    if (!(await this.leden()).ok) return false;
+    const wie = [norm(key.participant), norm(key.participantAlt)].filter(Boolean);
+    return !wie.length || wie.some((j) => this.isEigen(j) || j === this.g.persoon || this.lids.has(j));
   }
 
   /** The members may have changed, or the connection was gone for a while: ask again before anything else. */
@@ -434,7 +450,7 @@ export class Groep {
     // Given up only once the warning about it really left, so nothing disappears in silence.
     const oud = "status IN ('open', 'onbekend') AND binnen < ?";
     if (db.prepare(`SELECT 1 FROM groep_in WHERE ${oud}`).get(t - OPGEVEN_S) && (await this.sein({ soort: "melding", id: `blijft_liggen-${t}`, poging: 1 }))) {
-      db.prepare(`UPDATE groep_in SET status = 'opgegeven', verwerkt_op = ? WHERE ${oud}`).run(t, t - OPGEVEN_S);
+      db.prepare(`UPDATE groep_in SET status = CASE status WHEN 'open' THEN 'opgegeven' ELSE 'vreemd' END, verwerkt_op = ? WHERE ${oud}`).run(t, t - OPGEVEN_S);
     }
     type Rij = { id: string; status: string; seinen: number; sein_op: number | null };
     const aanDeBeurt = (r: Rij) => r.sein_op === null || nu() - r.sein_op >= (weer || r.seinen < SNEL_KEER ? OPNIEUW_S : LANGZAAM_S);
